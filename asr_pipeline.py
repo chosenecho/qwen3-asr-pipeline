@@ -716,13 +716,14 @@ class StateDB:
                 UPDATE media_items
                 SET asr_status = ?,
                     asr_task_id = COALESCE(?, asr_task_id),
+                    asr_phase = CASE WHEN ? IS NOT NULL THEN 'polling' ELSE asr_phase END,
                     asr_progress = COALESCE(?, asr_progress),
                     asr_message = COALESCE(?, asr_message),
                     asr_updated_at = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (status, task_id, progress, message, now, now, item_id),
+                (status, task_id, task_id, progress, message, now, now, item_id),
             )
             self.conn.commit()
 
@@ -1683,9 +1684,6 @@ def request_fingerprint(row: sqlite3.Row, audio: Path, ep: AsrEndpointConfig, ar
 
 def ensure_remote_task(db: StateDB, row: sqlite3.Row, client: AsrClient, fingerprint: str, overwrite: bool) -> str:
     item_id = int(row["id"])
-    if not overwrite and row["asr_phase"] in ("submitting", "submission_unknown"):
-        db.set_asr_phase(item_id, "submission_unknown", error="Submission outcome unknown; verify before reset/overwrite (may duplicate remote work)")
-        raise SubmissionUnknownError("Submission outcome unknown; verify before reset/overwrite (may duplicate remote work)")
     if not overwrite and row["asr_task_id"] and row["asr_status"] in ("running", "queued"):
         if normalize_base_url(row["asr_server_url"] or "") != client.ep.base_url:
             raise RecoverableTaskError("Remote endpoint changed; use explicit overwrite to create a replacement task")
@@ -1694,6 +1692,10 @@ def ensure_remote_task(db: StateDB, row: sqlite3.Row, client: AsrClient, fingerp
         if row["asr_fingerprint"] == fingerprint:
             db.set_asr_phase(item_id, "polling")
             return str(row["asr_task_id"])
+        raise RecoverableTaskError("Active task request differs; use explicit overwrite to create a replacement task")
+    if not overwrite and row["asr_phase"] in ("submitting", "submission_unknown"):
+        db.set_asr_phase(item_id, "submission_unknown", error="Submission outcome unknown; verify before reset/overwrite (may duplicate remote work)")
+        raise SubmissionUnknownError("Submission outcome unknown; verify before reset/overwrite (may duplicate remote work)")
     db.mark_asr_started(item_id, mode="async", server_url=client.ep.base_url, status="queued", message="submitting task")
     db.set_asr_fingerprint(item_id, fingerprint)
     try:
@@ -1708,8 +1710,8 @@ def ensure_remote_task(db: StateDB, row: sqlite3.Row, client: AsrClient, fingerp
     except Exception as exc:
         db.set_asr_phase(item_id, "submission_unknown", error=str(exc))
         raise SubmissionUnknownError(str(exc)) from exc
+    # Persist the known identity and polling phase in the same transaction.
     db.update_asr_progress(item_id, status="queued", progress=1.0, message="task created", task_id=task_id)
-    db.set_asr_phase(item_id, "polling")
     return task_id
 
 
@@ -1836,7 +1838,8 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                     counts["total"] += 1
                     failure(row, FileNotFoundError(f"Audio missing or empty: {audio}"))
                     continue
-                if not args.overwrite and row["asr_phase"] in ("submitting", "submission_unknown"):
+                if (not args.overwrite and row["asr_phase"] in ("submitting", "submission_unknown")
+                        and not (row["asr_task_id"] and row["asr_status"] in ("running", "queued"))):
                     seen.add(item_id)
                     counts["total"] += 1
                     db.set_asr_phase(item_id, "submission_unknown")

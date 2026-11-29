@@ -91,6 +91,73 @@ class TranscriptionTests(unittest.TestCase):
         self.assertEqual(self.run_cli(self.success), 0)
         self.assertNotIn('POST', [method for method, _ in self.calls])
 
+    def test_task_id_and_polling_phase_are_committed_together(self):
+        update = p.StateDB.update_asr_progress
+        persisted = []
+
+        def interrupt_after_save(db, item_id, **kwargs):
+            update(db, item_id, **kwargs)
+            if kwargs.get('message') == 'task created':
+                persisted.append(self.row())
+                raise p.RecoverableTaskError('interrupted after task identity commit')
+
+        with patch.object(p.StateDB, 'update_asr_progress', interrupt_after_save):
+            self.assertEqual(self.run_cli(self.success), 2)
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0]['asr_task_id'], 'task-1')
+        self.assertEqual(persisted[0]['asr_phase'], 'polling')
+        self.calls.clear()
+        self.assertEqual(self.run_cli(self.success), 0)
+        self.assertNotIn('POST', [method for method, _ in self.calls])
+        self.assertEqual(self.row()['asr_attempts'], 1)
+
+    def test_known_task_with_stale_submission_phase_resumes(self):
+        def fail_poll(method, url, **kwargs):
+            if method == 'POST':
+                return self.success(method, url, **kwargs)
+            raise TimeoutError('temporarily offline')
+
+        for phase in ('submitting', 'submission_unknown'):
+            for prefetch in ('0', '2'):
+                with self.subTest(phase=phase, prefetch=prefetch):
+                    self.assertEqual(self.run_cli(fail_poll, '--overwrite'), 2)
+                    db = p.StateDB(self.db_path)
+                    try:
+                        db.set_asr_phase(self.item_id, phase)
+                    finally:
+                        db.close()
+                    attempts = self.row()['asr_attempts']
+                    self.calls.clear()
+                    self.assertEqual(self.run_cli(self.success, '--prefetch', prefetch), 0)
+                    self.assertNotIn('POST', [method for method, _ in self.calls])
+                    self.assertIn(('GET', 'http://fixture.local/v1/asr/tasks/task-1'), self.calls)
+                    self.assertEqual(self.row()['asr_attempts'], attempts)
+
+    def test_stale_phase_does_not_bypass_task_identity_checks(self):
+        def fail_poll(method, url, **kwargs):
+            if method == 'POST':
+                return self.success(method, url, **kwargs)
+            raise TimeoutError('temporarily offline')
+
+        for options, legacy in ((('--language', 'zh'), False),
+                                (('--url', 'http://other.local'), False),
+                                ((), True)):
+            with self.subTest(options=options, legacy=legacy):
+                self.assertEqual(self.run_cli(fail_poll, '--overwrite'), 2)
+                db = p.StateDB(self.db_path)
+                try:
+                    db.set_asr_phase(self.item_id, 'submitting')
+                    if legacy:
+                        db.set_asr_fingerprint(self.item_id, None)
+                finally:
+                    db.close()
+                attempts = self.row()['asr_attempts']
+                self.calls.clear()
+                self.assertEqual(self.run_cli(self.success, *options), 2)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.row()['asr_task_id'], 'task-1')
+                self.assertEqual(self.row()['asr_attempts'], attempts)
+
     def test_unknown_submission_is_not_repeated(self):
         def timeout(method, url, **kwargs):
             self.calls.append((method, url))
