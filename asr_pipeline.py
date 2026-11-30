@@ -316,6 +316,31 @@ class TranscriptStore:
                 temp.unlink(missing_ok=True)
 
 
+def transcript_output_conflicts(rows: list[sqlite3.Row], root: Path, save_json: bool = False) -> set[int]:
+    """Check default and recorded ownership across the database before selection."""
+    targets: dict[int, list[Path]] = {}
+    for row in rows:
+        paths = build_output_paths(root, row["source_group"], row["video_rel_path"],
+                                   save_json or bool(row["json_path"]))
+        owned = list(paths.values())
+        marker_targets = {paths["marker"]: paths["txt"]}
+        for field in ("txt_path", "srt_path", "json_path"):
+            if row[field]:
+                owned.append(Path(row[field]))
+        if row["txt_path"]:
+            txt = Path(row["txt_path"])
+            recorded_marker = txt.with_name("." + txt.stem + ".complete.json")
+            owned.append(recorded_marker)
+            marker_targets[recorded_marker] = txt
+        # A save-json commit at either location may not have reached the DB write.
+        for marker_path, txt in marker_targets.items():
+            marker = TranscriptStore({"marker": marker_path}).read_marker()
+            if marker and isinstance(marker.get("files"), dict) and "json" in marker["files"]:
+                owned.append(txt.with_suffix(".json"))
+        targets[int(row["id"])] = owned
+    return output_conflicts(targets)
+
+
 SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -1842,13 +1867,13 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                 print(f"[FAILED] {row['video_rel_path']}: {exc}", file=sys.stderr, flush=True)
 
         def candidates() -> deque[sqlite3.Row]:
-            all_rows = db.all_items(args.group)
-            targets = {int(row["id"]): list(build_output_paths(root, row["source_group"], row["video_rel_path"],
-                       args.save_json or bool(row["json_path"])).values()) for row in all_rows}
-            conflicts = output_conflicts(targets)
+            all_rows = db.all_items()
+            conflicts = transcript_output_conflicts(all_rows, root, args.save_json)
             result: deque[sqlite3.Row] = deque()
             for row in all_rows:
                 item_id = int(row["id"])
+                if args.group and row["source_group"] != args.group:
+                    continue
                 if item_id in seen or (selected_ids is not None and item_id not in selected_ids):
                     continue
                 if args.limit and counts["total"] >= args.limit:
@@ -1858,7 +1883,7 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                 if item_id in conflicts:
                     seen.add(item_id)
                     counts["total"] += 1
-                    failure(row, ValueError("Output path collision: multiple inputs produce the same transcript"))
+                    failure(row, ValueError("Output path collision: multiple inputs own the same transcript"), True)
                     continue
                 audio = Path(row["audio_path"])
                 if not audio.is_file() or audio.stat().st_size == 0:
@@ -1992,18 +2017,10 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         if db.public_snapshot:
             print("Public archive index: no local execution state to reconcile.")
             return 0
-        rows = db.all_items(args.group)
-        targets: dict[int, list[Path]] = {}
-        for row in rows:
-            paths = list(build_output_paths(Path(args.output_dir).resolve(), row["source_group"], row["video_rel_path"],
-                                           bool(row["json_path"])).values())
-            if row["txt_path"] and row["srt_path"]:
-                txt = Path(row["txt_path"])
-                paths.extend((txt, Path(row["srt_path"]), txt.with_name("." + txt.stem + ".complete.json")))
-            if row["json_path"]:
-                paths.append(Path(row["json_path"]))
-            targets[int(row["id"])] = paths
-        conflicts = output_conflicts(targets)
+        all_rows = db.all_items()
+        rows = [row for row in all_rows if not args.group or row["source_group"] == args.group]
+        conflicts = transcript_output_conflicts(all_rows, Path(args.output_dir).resolve())
+        conflicts.intersection_update(int(row["id"]) for row in rows)
         for row in rows:
             item_id = int(row["id"])
             if item_id in conflicts:

@@ -229,6 +229,83 @@ class TranscriptionTests(unittest.TestCase):
                 self.assertIn('collision', output.getvalue())
                 self.assertEqual(self.row()['asr_status'], 'failed')
 
+    def add_recorded_output_owner(self, group, **paths):
+        db = p.StateDB(self.db_path)
+        try:
+            db.upsert_videos(group, [('owner', 'owner', str(self.root/'owner.mp4'), 'owner.mp4', 5, 1)])
+            owner = next(row for row in db.all_items() if row['video_rel_path'] == 'owner.mp4')
+            with db._lock, db.conn:
+                db.conn.execute('UPDATE media_items SET asr_status=\'done\', txt_path=?, srt_path=?, json_path=? WHERE id=?',
+                                (paths.get('txt_path'), paths.get('srt_path'), paths.get('json_path'), owner['id']))
+            return int(owner['id'])
+        finally:
+            db.close()
+
+    def test_recorded_output_ownership_blocks_transcription(self):
+        self.assertEqual(self.run_cli(self.sync_success, '--mode', 'sync', '--save-json'), 0)
+        paths = p.build_output_paths(self.root/'out', 'group', 'clip.mp4', True)
+        original_files = {kind: path.read_bytes() for kind, path in paths.items()}
+        original_row = self.row()
+        for group in ('group', 'other-group'):
+            for kind in ('txt', 'srt', 'json', 'marker'):
+                field = kind + '_path' if kind != 'marker' else 'json_path'
+                owner_id = self.add_recorded_output_owner(group, **{field: str(paths[kind])})
+                for options, recover in (((), True), (('--overwrite',), True),
+                                         (('--mode', 'async', '--prefetch', '2'), True),
+                                         (('--mode', 'async', '--prefetch', '2', '--save-json'), False)):
+                    with self.subTest(group=group, kind=kind, options=options, recover=recover):
+                        for name, content in original_files.items():
+                            paths[name].write_bytes(content)
+                        active = recover and '--prefetch' in options
+                        self.update_row(asr_status='queued' if active else 'pending', txt_path=None, srt_path=None, json_path=None,
+                                        asr_phase='polling' if active else None, asr_task_id='known-task' if active else None,
+                                        asr_attempts=original_row['asr_attempts'],
+                                        asr_fingerprint=original_row['asr_fingerprint'] if recover else None)
+                        before = self.row()
+                        self.calls.clear()
+                        self.assertEqual(self.run_cli(self.success, '--ids', str(self.item_id), *options), 2)
+                        self.assertEqual(self.calls, [])
+                        after = self.row()
+                        for key in ('asr_status', 'asr_phase', 'asr_attempts', 'asr_task_id', 'asr_fingerprint', 'txt_path', 'srt_path', 'json_path'):
+                            self.assertEqual(after[key], before[key], key)
+                        self.assertEqual({kind: path.read_bytes() for kind, path in paths.items()}, original_files)
+                db = p.StateDB(self.db_path)
+                try:
+                    with db._lock, db.conn:
+                        db.conn.execute('DELETE FROM media_items WHERE id=?', (owner_id,))
+                finally:
+                    db.close()
+
+    def test_reconcile_group_checks_recorded_owners_outside_selection(self):
+        self.assertEqual(self.run_cli(self.sync_success, '--mode', 'sync'), 0)
+        self.update_row(asr_status='pending')
+        self.add_recorded_output_owner('other-group', txt_path=str(self.root/'out/group/clip.txt'))
+        args = p.build_parser().parse_args(['--db', str(self.db_path), 'reconcile', '--group', 'group',
+                                          '--output-dir', str(self.root/'out')])
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                args.apply = apply
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(p.cmd_reconcile(args), 2)
+                self.assertEqual(self.row()['asr_status'], 'pending')
+
+    def test_reconcile_historical_marker_json_checks_other_recorded_owners(self):
+        self.assertEqual(self.run_cli(self.sync_success, '--mode', 'sync', '--save-json'), 0)
+        self.update_row(asr_status='pending', json_path=None)
+        paths = p.build_output_paths(self.root/'out', 'group', 'clip.mp4', True)
+        self.add_recorded_output_owner('other-group', json_path=str(paths['json']))
+        original_files = {kind: path.read_bytes() for kind, path in paths.items()}
+        args = p.build_parser().parse_args(['--db', str(self.db_path), 'reconcile', '--group', 'group',
+                                          '--output-dir', str(self.root/'new-out')])
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                args.apply = apply
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(p.cmd_reconcile(args), 2)
+                self.assertEqual(self.row()['asr_status'], 'pending')
+                self.assertIsNone(self.row()['json_path'])
+                self.assertEqual({kind: path.read_bytes() for kind, path in paths.items()}, original_files)
+
     def test_marker_provenance_and_optional_json_name_must_match(self):
         for change in ('producer', 'schema', 'input_path', 'json_name'):
             with self.subTest(change=change):
