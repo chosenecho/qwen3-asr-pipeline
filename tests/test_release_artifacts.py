@@ -111,6 +111,108 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Size mismatch"):
             release.validate_release(self.out, skip_verify=True)
 
+    def interrupted_restore(self, relative="data/transcripts/lectures/a.txt", backup=True):
+        target = self.dest / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"interrupted")
+        work = self.dest / ".release-restore"
+        work.mkdir(exist_ok=True)
+        if backup:
+            saved = work / "backup" / relative
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            saved.write_bytes(b"old a")
+        new_file = self.dest / "data/transcripts/lectures/b.srt"
+        new_file.parent.mkdir(parents=True, exist_ok=True)
+        new_file.write_bytes(b"partial new")
+        (work / "journal.json").write_text(json.dumps({"state": "committing", "entries": [
+            {"path": relative, "existed": True},
+            {"path": "data/transcripts/lectures/b.srt", "existed": False},
+        ]}), encoding="utf-8")
+        return work
+
+    def damage_release(self, failure):
+        manifest = self.package()
+        if failure in ("MANIFEST.json", "SHA256SUMS.txt"):
+            (self.out / failure).unlink()
+        else:
+            archive = self.out / manifest["assets"][-1]["name"]
+            if failure == "part":
+                archive.unlink()
+            else:
+                raw = archive.read_bytes()
+                archive.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
+
+    def test_restore_recovers_old_transaction_before_invalid_source(self):
+        for failure in ("MANIFEST.json", "SHA256SUMS.txt", "part", "digest"):
+            with self.subTest(failure=failure):
+                self.damage_release(failure)
+                work = self.interrupted_restore()
+                # A second call must leave the already recovered files unchanged.
+                for _ in range(2):
+                    with self.assertRaises((FileNotFoundError, RuntimeError)):
+                        release.restore_artifacts(self.out, self.dest)
+                    self.assert_unchanged()
+                    self.assertFalse(work.exists())
+
+    def test_invalid_source_without_transaction_never_creates_or_changes_target(self):
+        for failure in ("MANIFEST.json", "SHA256SUMS.txt", "part", "digest"):
+            with self.subTest(failure=failure):
+                self.damage_release(failure)
+                missing = self.root / ("missing-" + failure)
+                with self.assertRaises((FileNotFoundError, RuntimeError)):
+                    release.restore_artifacts(self.out, missing)
+                self.assertFalse(missing.exists())
+                self.dest.mkdir(exist_ok=True)
+                target = self.dest / "data/transcripts/lectures/a.txt"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"old a")
+                with self.assertRaises((FileNotFoundError, RuntimeError)):
+                    release.restore_artifacts(self.out, self.dest)
+                self.assert_unchanged()
+                self.assertFalse((self.dest / ".release-restore").exists())
+
+    def test_restore_recovery_errors_take_precedence_over_invalid_source(self):
+        for failure in ("backup", "sidecar", "journal"):
+            with self.subTest(failure=failure):
+                self.dest = self.root / ("blocked-" + failure)
+                self.damage_release("MANIFEST.json")
+                work = self.interrupted_restore("data/pipeline.db", backup=failure != "backup")
+                log = work / "journal.json"
+                if failure == "sidecar":
+                    (self.dest / "data/pipeline.db-wal").write_bytes(b"active")
+                elif failure == "journal":
+                    log.write_text("{broken", encoding="utf-8")
+                expected = {"backup": "backup missing", "sidecar": "WAL", "journal": "Expecting"}[failure]
+                with self.assertRaisesRegex((RuntimeError, ValueError), expected):
+                    release.restore_artifacts(self.out, self.dest)
+                self.assertTrue(log.is_file())
+                self.assertEqual((self.dest / "data/pipeline.db").read_bytes(), b"interrupted")
+                self.assertEqual((self.dest / "data/transcripts/lectures/b.srt").read_bytes(), b"partial new")
+                self.assertFalse((work / "stage").exists())
+
+    def test_restore_recovers_old_transaction_then_restores_valid_source(self):
+        self.package()
+        self.interrupted_restore()
+        release.restore_artifacts(self.out, self.dest)
+        self.assertEqual((self.dest / "data/transcripts/lectures/a.txt").read_text(), "new a")
+        self.assertEqual((self.dest / "data/transcripts/lectures/b.srt").read_text(), "new b")
+        self.assertFalse((self.dest / ".release-restore").exists())
+
+    def test_source_inside_restore_workspace_is_preserved_before_cleanup(self):
+        for journal in (False, True):
+            with self.subTest(journal=journal):
+                self.dest = self.root / ("nested-" + str(journal))
+                work = self.interrupted_restore() if journal else self.dest / ".release-restore"
+                self.out = work / "download"
+                self.package()
+                manifest = (self.out / "MANIFEST.json").read_bytes()
+                with self.assertRaisesRegex(RuntimeError, "Source.*restore workspace"):
+                    release.restore_artifacts(self.out, self.dest)
+                self.assertEqual((self.out / "MANIFEST.json").read_bytes(), manifest)
+                if journal:
+                    self.assertTrue((work / "journal.json").is_file())
+                    self.assertEqual((self.dest / "data/transcripts/lectures/a.txt").read_bytes(), b"interrupted")
+
     def test_crash_before_initial_journal_can_restart(self):
         self.package()
         work = self.dest / ".release-restore"

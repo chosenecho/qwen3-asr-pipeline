@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 from email.utils import parsedate_to_datetime
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -206,6 +207,14 @@ def build_output_paths(root: Path, group: str, relative_path: str, save_json: bo
     return result
 
 
+def output_conflicts(targets: dict[int, list[Path]]) -> set[int]:
+    owners: dict[str, set[int]] = {}
+    for item_id, paths in targets.items():
+        for target in paths:
+            owners.setdefault(os.path.normcase(str(target.resolve())), set()).add(item_id)
+    return {item_id for ids in owners.values() if len(ids) > 1 for item_id in ids}
+
+
 class TranscriptStore:
     """Commit files first and a verifiable completion record last."""
 
@@ -253,6 +262,30 @@ class TranscriptStore:
         except (OSError, TypeError, ValueError):
             return False
 
+    def committed_paths(self, source: str | None, request: str | None, input_path: Path) -> dict[str, Path] | None:
+        """Inspect committed output without changing files, state or remote tasks."""
+        if not self.valid(source, request):
+            return None
+        marker = self.read_marker()
+        if marker is None:
+            return None
+        recorded_input = marker.get("input_path")
+        if not isinstance(recorded_input, str) or not recorded_input:
+            return None
+        try:
+            if Path(recorded_input).resolve() != input_path.resolve():
+                return None
+        except (OSError, ValueError):
+            return None
+        paths = dict(self.paths)
+        if "json" in marker["files"]:
+            expected_json = paths["txt"].with_suffix(".json")
+            # Preserve the full dotted stem: clip.part.txt -> clip.part.json.
+            if marker["files"]["json"]["name"] != expected_json.name:
+                return None
+            paths["json"] = expected_json
+        return paths
+
     def commit(self, text: str, subtitle: str, payload: Any, source: str, request: str, input_path: str) -> None:
         self.paths["marker"].parent.mkdir(parents=True, exist_ok=True)
         contents = {"txt": text + ("\n" if text and not text.endswith("\n") else ""), "srt": subtitle}
@@ -281,6 +314,31 @@ class TranscriptStore:
         finally:
             for temp, _ in staged:
                 temp.unlink(missing_ok=True)
+
+
+def transcript_output_conflicts(rows: list[sqlite3.Row], root: Path, save_json: bool = False) -> set[int]:
+    """Check default and recorded ownership across the database before selection."""
+    targets: dict[int, list[Path]] = {}
+    for row in rows:
+        paths = build_output_paths(root, row["source_group"], row["video_rel_path"],
+                                   save_json or bool(row["json_path"]))
+        owned = list(paths.values())
+        marker_targets = {paths["marker"]: paths["txt"]}
+        for field in ("txt_path", "srt_path", "json_path"):
+            if row[field]:
+                owned.append(Path(row[field]))
+        if row["txt_path"]:
+            txt = Path(row["txt_path"])
+            recorded_marker = txt.with_name("." + txt.stem + ".complete.json")
+            owned.append(recorded_marker)
+            marker_targets[recorded_marker] = txt
+        # A save-json commit at either location may not have reached the DB write.
+        for marker_path, txt in marker_targets.items():
+            marker = TranscriptStore({"marker": marker_path}).read_marker()
+            if marker and isinstance(marker.get("files"), dict) and "json" in marker["files"]:
+                owned.append(txt.with_suffix(".json"))
+        targets[int(row["id"])] = owned
+    return output_conflicts(targets)
 
 
 SCHEMA_SQL = """
@@ -625,36 +683,6 @@ class StateDB:
 
     # ---- ASR transcription progress updates ----
 
-    def get_items_for_transcription(
-        self,
-        *,
-        source_group: str | None,
-        overwrite: bool,
-        retry_failed: bool,
-        item_ids: list[int] | None = None,
-        limit: int | None = None,
-    ) -> list[sqlite3.Row]:
-        clauses = ["audio_status = 'done'", "audio_path IS NOT NULL"]
-        params: list[Any] = []
-        if source_group:
-            clauses.append("source_group = ?")
-            params.append(source_group)
-        if item_ids:
-            placeholders = ",".join("?" for _ in item_ids)
-            clauses.append(f"id IN ({placeholders})")
-            params.extend(item_ids)
-        if not overwrite:
-            if retry_failed:
-                clauses.append("asr_status IN ('pending', 'queued', 'running', 'failed')")
-            else:
-                clauses.append("asr_status IN ('pending', 'queued', 'running')")
-        sql = f"SELECT * FROM media_items WHERE {' AND '.join(clauses)} ORDER BY source_group, video_rel_path"
-        if limit and limit > 0:
-            sql += " LIMIT ?"
-            params.append(limit)
-        with self._lock:
-            return list(self.conn.execute(sql, params).fetchall())
-
     def count_unfinished_audio(self, source_group: str | None) -> int:
         clauses = ["audio_status IN ('pending', 'running')"]
         params: list[Any] = []
@@ -672,19 +700,21 @@ class StateDB:
         *,
         mode: str,
         server_url: str,
+        fingerprint: str | None = None,
         status: str = "running",
         progress: float = 0.0,
         message: str | None = None,
         task_id: str | None = None,
     ) -> None:
         now = utc_now()
-        with self._lock:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 UPDATE media_items
                 SET asr_status = ?,
                     asr_mode = ?,
                     asr_server_url = ?,
+                    asr_fingerprint = ?,
                     asr_task_id = ?,
                     asr_phase = CASE WHEN ? = 'async' THEN CASE WHEN ? IS NULL THEN 'submitting' ELSE 'polling' END ELSE 'writing' END,
                     asr_progress = ?,
@@ -696,9 +726,8 @@ class StateDB:
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (status, mode, server_url, task_id, mode, task_id, progress, message, now, now, now, item_id),
+                (status, mode, server_url, fingerprint, task_id, mode, task_id, progress, message, now, now, now, item_id),
             )
-            self.conn.commit()
 
     def update_asr_progress(
         self,
@@ -765,22 +794,23 @@ class StateDB:
             )
             self.conn.commit()
 
-    def mark_asr_failed(self, item_id: int, error: str) -> None:
+    def mark_asr_failed(self, item_id: int, error: str, *, preserve_task: bool = False) -> None:
+        """Record failure atomically, retaining resumable identity when requested."""
         now = utc_now()
-        with self._lock:
+        with self._lock, self.conn:
             self.conn.execute(
                 """
                 UPDATE media_items
-                SET asr_status = 'failed',
+                SET asr_status = CASE WHEN ? THEN asr_status ELSE 'failed' END,
+                    asr_phase = CASE WHEN ? THEN asr_phase ELSE NULL END,
                     asr_error = ?,
                     asr_updated_at = ?,
-                    asr_finished_at = ?,
+                    asr_finished_at = CASE WHEN ? THEN asr_finished_at ELSE ? END,
                     updated_at = ?
                 WHERE id = ?
                 """,
-                (error[:2000], now, now, now, item_id),
+                (preserve_task, preserve_task, error[:2000], now, preserve_task, now, now, item_id),
             )
-            self.conn.commit()
 
     def reset_items(self, stage: str, statuses: list[str], source_group: str | None = None) -> int:
         self.require_private()
@@ -826,22 +856,19 @@ class StateDB:
             self.conn.execute("UPDATE media_items SET asr_phase=?,asr_error=?,asr_updated_at=?,updated_at=? WHERE id=?",
                               (phase,error,utc_now(),utc_now(),item_id))
 
-    def set_asr_fingerprint(self, item_id: int, fingerprint: str) -> None:
+    def invalidate_asr(self, item_id: int, reason: str) -> None:
         with self._lock, self.conn:
-            self.conn.execute("UPDATE media_items SET asr_fingerprint=? WHERE id=?", (fingerprint,item_id))
-
-    def invalidate_asr(self, item_id: int, reason: str, *, keep_task: bool = False) -> None:
-        with self._lock, self.conn:
-            self.conn.execute("""UPDATE media_items SET asr_status=?,asr_progress=0,asr_message=?,asr_error=NULL,
-                asr_phase=?,asr_task_id=CASE WHEN ? THEN asr_task_id ELSE NULL END,
+            self.conn.execute("""UPDATE media_items SET asr_status='pending',asr_progress=0,asr_message=?,asr_error=NULL,
+                asr_phase=NULL,asr_task_id=NULL,asr_fingerprint=NULL,
                 txt_path=NULL,srt_path=NULL,json_path=NULL,updated_at=? WHERE id=?""",
-                ("running" if keep_task else "pending",reason,"polling" if keep_task else None,keep_task,utc_now(),item_id))
+                (reason,utc_now(),item_id))
 
     def invalidate_audio(self, item_id: int, reason: str) -> None:
         with self._lock, self.conn:
-            self.conn.execute("UPDATE media_items SET audio_status='pending',audio_fingerprint=NULL,audio_error=?,updated_at=? WHERE id=?",
-                              (reason,utc_now(),item_id))
-        self.invalidate_asr(item_id, reason)
+            self.conn.execute("""UPDATE media_items SET audio_status='pending',audio_fingerprint=NULL,audio_error=?,
+                asr_status='pending',asr_progress=0,asr_message=?,asr_error=NULL,asr_fingerprint=NULL,
+                asr_phase=NULL,asr_task_id=NULL,txt_path=NULL,srt_path=NULL,json_path=NULL,updated_at=? WHERE id=?""",
+                (reason,reason,utc_now(),item_id))
 
     def adopt_legacy(self, item_id: int) -> None:
         row = self.get_item(item_id)
@@ -1518,7 +1545,10 @@ def _extract_segments_and_text(payload: Any) -> tuple[str, list[dict[str, Any]]]
     for _ in range(8):
         if not isinstance(root, dict):
             raise AsrProtocolError("ASR result must be an object")
-        completed = completed or str(root.get("status", root.get("state", ""))).lower() in DONE_ASR_STATUSES
+        status = str(root.get("status", root.get("state", ""))).strip().lower()
+        if status in FAIL_ASR_STATUSES or root.get("success") is False:
+            raise AsrProtocolError("ASR response reports failure")
+        completed = completed or status in DONE_ASR_STATUSES or root.get("success") is True
         nested = next((root[k] for k in ("result", "data", "output") if isinstance(root.get(k), dict)), None)
         if nested is None:
             break
@@ -1696,8 +1726,8 @@ def ensure_remote_task(db: StateDB, row: sqlite3.Row, client: AsrClient, fingerp
     if not overwrite and row["asr_phase"] in ("submitting", "submission_unknown"):
         db.set_asr_phase(item_id, "submission_unknown", error="Submission outcome unknown; verify before reset/overwrite (may duplicate remote work)")
         raise SubmissionUnknownError("Submission outcome unknown; verify before reset/overwrite (may duplicate remote work)")
-    db.mark_asr_started(item_id, mode="async", server_url=client.ep.base_url, status="queued", message="submitting task")
-    db.set_asr_fingerprint(item_id, fingerprint)
+    db.mark_asr_started(item_id, mode="async", server_url=client.ep.base_url, fingerprint=fingerprint,
+                        status="queued", message="submitting task")
     try:
         task_id = client.submit(Path(row["audio_path"]))
     except AsrHttpError as exc:
@@ -1757,6 +1787,40 @@ def _resolve_transcribe_mode(row: sqlite3.Row, audio_path: Path, args: argparse.
     return mode, dur
 
 
+@dataclass(frozen=True)
+class TranscriptionDecision:
+    action: str  # skip, local, remote, new, blocked
+    reason: str = ""
+    error: Exception | None = None
+
+
+def decide_transcription(row: sqlite3.Row, fingerprint: str, endpoint_url: str, *,
+                         overwrite: bool, save_json: bool, committed: bool) -> TranscriptionDecision:
+    """Choose from a validated snapshot; no SQL, filesystem, HTTP or logging."""
+    if overwrite:
+        return TranscriptionDecision("new")
+    if row["asr_status"] == "done" and row["asr_fingerprint"] is None:
+        return TranscriptionDecision("skip", "result provenance unverified; use reconcile or explicit overwrite.")
+    active = bool(row["asr_task_id"] and row["asr_status"] in ("running", "queued"))
+    if active and (normalize_base_url(row["asr_server_url"] or "") != endpoint_url
+                   or row["asr_fingerprint"] != fingerprint):
+        return TranscriptionDecision("blocked", error=RecoverableTaskError(
+            "Active task endpoint or request differs; explicit overwrite is required to replace it"))
+    if row["asr_fingerprint"] == fingerprint and committed:
+        return TranscriptionDecision("skip" if row["asr_status"] == "done" else "local")
+    if row["asr_phase"] in ("submitting", "submission_unknown") and not active:
+        return TranscriptionDecision("blocked", error=SubmissionUnknownError(
+            "Submission outcome unknown; verify before explicit reset/overwrite (may duplicate work)"))
+    if row["asr_fingerprint"] and row["asr_fingerprint"] != fingerprint:
+        return TranscriptionDecision("new", "audio or request parameters changed")
+    if row["asr_status"] == "done":
+        if save_json and not row["json_path"]:
+            return TranscriptionDecision("blocked", error=ValueError(
+                "JSON was not saved; use explicit overwrite to regenerate raw response"))
+        return TranscriptionDecision("new", "output missing, changed, or not committed")
+    return TranscriptionDecision("remote" if active else "new")
+
+
 def cmd_transcribe(args: argparse.Namespace) -> int:
     ep = resolve_asr_endpoint(endpoint=args.endpoint, url=args.url, api_key=args.api_key,
         modal_key=args.modal_key, modal_secret=args.modal_secret, cli_headers=args.header, include_words=args.include_words)
@@ -1797,30 +1861,19 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
 
         def failure(row: sqlite3.Row, exc: Exception, preserve: bool = False) -> None:
             item_id = int(row["id"])
-            current = db.get_item(item_id)
-            if preserve:
-                phase = current["asr_phase"]
-                db.set_asr_phase(item_id, phase, error=str(exc))
-            else:
-                db.mark_asr_failed(item_id, str(exc))
-                db.set_asr_phase(item_id, None, error=str(exc))
+            db.mark_asr_failed(item_id, str(exc), preserve_task=preserve)
             with counter_lock:
                 counts["failed"] += 1
                 print(f"[FAILED] {row['video_rel_path']}: {exc}", file=sys.stderr, flush=True)
 
-        def candidates() -> list[sqlite3.Row]:
-            all_rows = db.all_items(args.group)
-            target_ids: dict[str, list[int]] = {}
-            for row in all_rows:
-                paths = build_output_paths(root, row["source_group"], row["video_rel_path"], args.save_json)
-                for target in paths.values():
-                    owners = target_ids.setdefault(os.path.normcase(str(target)), [])
-                    if int(row["id"]) not in owners:
-                        owners.append(int(row["id"]))
-            conflicts = {i for ids in target_ids.values() if len(ids) > 1 for i in ids}
-            result: list[sqlite3.Row] = []
+        def candidates() -> deque[sqlite3.Row]:
+            all_rows = db.all_items()
+            conflicts = transcript_output_conflicts(all_rows, root, args.save_json)
+            result: deque[sqlite3.Row] = deque()
             for row in all_rows:
                 item_id = int(row["id"])
+                if args.group and row["source_group"] != args.group:
+                    continue
                 if item_id in seen or (selected_ids is not None and item_id not in selected_ids):
                     continue
                 if args.limit and counts["total"] >= args.limit:
@@ -1830,7 +1883,7 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                 if item_id in conflicts:
                     seen.add(item_id)
                     counts["total"] += 1
-                    failure(row, ValueError("Output path collision: multiple inputs produce the same transcript"))
+                    failure(row, ValueError("Output path collision: multiple inputs own the same transcript"), True)
                     continue
                 audio = Path(row["audio_path"])
                 if not audio.is_file() or audio.stat().st_size == 0:
@@ -1838,47 +1891,39 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                     counts["total"] += 1
                     failure(row, FileNotFoundError(f"Audio missing or empty: {audio}"))
                     continue
-                if (not args.overwrite and row["asr_phase"] in ("submitting", "submission_unknown")
-                        and not (row["asr_task_id"] and row["asr_status"] in ("running", "queued"))):
-                    seen.add(item_id)
-                    counts["total"] += 1
-                    db.set_asr_phase(item_id, "submission_unknown")
-                    failure(row, SubmissionUnknownError("Submission outcome unknown; verify before explicit reset/overwrite (may duplicate work)"), True)
-                    continue
                 if row["asr_status"] == "failed" and args.no_retry_failed and not args.overwrite:
                     continue
                 fingerprint = request_fingerprint(row, audio, ep, args)
-                if row["asr_status"] == "done" and not args.overwrite and row["asr_fingerprint"] is None:
-                    print(f"[LEGACY] {row['video_rel_path']}: result provenance unverified; use reconcile or explicit overwrite.", flush=True)
-                    seen.add(item_id)
-                    counts["skipped"] += 1
-                    continue
-                if (not args.overwrite and row["asr_task_id"] and row["asr_status"] in ("running", "queued")
-                        and (normalize_base_url(row["asr_server_url"] or "") != ep.base_url
-                             or row["asr_fingerprint"] not in (None, fingerprint))):
-                    seen.add(item_id)
-                    counts["total"] += 1
-                    failure(row, RecoverableTaskError("Active task endpoint or request differs; explicit overwrite is required to replace it"), True)
-                    continue
-                if not args.overwrite and row["asr_fingerprint"] and row["asr_fingerprint"] != fingerprint:
-                    db.invalidate_asr(item_id, "audio or request parameters changed")
-                    row = db.get_item(item_id)
-                if row["asr_status"] == "done" and not args.overwrite:
+                committed = None
+                if not args.overwrite and row["asr_fingerprint"] == fingerprint:
                     store = TranscriptStore(build_output_paths(root, row["source_group"], row["video_rel_path"], args.save_json))
-                    if store.valid(file_fingerprint(audio), fingerprint):
-                        seen.add(item_id)
-                        counts["skipped"] += 1
-                        continue
-                    if args.save_json and not row["json_path"]:
-                        seen.add(item_id)
-                        counts["total"] += 1
-                        failure(row, ValueError("JSON was not saved; use explicit overwrite to regenerate raw response"), True)
-                        continue
-                    db.invalidate_asr(item_id, "output missing, changed, or not committed")
-                    row = db.get_item(item_id)
+                    committed = store.committed_paths(file_fingerprint(audio), fingerprint, audio)
+                decision = decide_transcription(row, fingerprint, ep.base_url, overwrite=args.overwrite,
+                                                save_json=args.save_json, committed=committed is not None)
                 seen.add(item_id)
+                if decision.action == "skip":
+                    counts["skipped"] += 1
+                    if decision.reason:
+                        print(f"[LEGACY] {row['video_rel_path']}: {decision.reason}", flush=True)
+                    continue
                 counts["total"] += 1
-                result.append(row)
+                if decision.action == "blocked":
+                    if isinstance(decision.error, SubmissionUnknownError):
+                        db.set_asr_phase(item_id, "submission_unknown")
+                    failure(row, decision.error, True)
+                elif decision.action == "local":
+                    try:
+                        db.mark_asr_done(item_id, txt_path=committed["txt"], srt_path=committed["srt"], json_path=committed.get("json"))
+                    except Exception as exc:
+                        failure(row, exc, True)
+                    else:
+                        counts["done"] += 1
+                        print(f"[RECOVERED] (local, no HTTP) {row['video_rel_path']}", flush=True)
+                else:
+                    if decision.reason:
+                        db.invalidate_asr(item_id, decision.reason)
+                        row = db.get_item(item_id)
+                    result.append(row)
             return result
 
         def process(row: sqlite3.Row, mode: str, fingerprint: str, task_id: str | None) -> None:
@@ -1891,8 +1936,8 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                     task_id = task_id or ensure_remote_task(db, db.get_item(item_id), client, fingerprint, args.overwrite)
                     text, subtitle, payload = client.poll(task_id, db, item_id)
                 else:
-                    db.mark_asr_started(item_id, mode="sync", server_url=ep.base_url, message="transcribing")
-                    db.set_asr_fingerprint(item_id, fingerprint)
+                    db.mark_asr_started(item_id, mode="sync", server_url=ep.base_url,
+                                        fingerprint=fingerprint, message="transcribing")
                     text, subtitle, payload = client.sync(audio)
                 source = file_fingerprint(audio)
                 # Reject an audio file replaced while this request was in flight.
@@ -1913,16 +1958,19 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                 failure(row, exc, bool(task_id) or isinstance(exc, RecoverableTaskError))
 
         ready = candidates()
-        scheduled = 0
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
                 futures: set[concurrent.futures.Future[None]] = set()
                 exhausted = False
                 while not stop.is_set() and (ready or futures or not exhausted):
                     while ready and len(futures) < capacity and not stop.is_set():
-                        row = ready.pop(0)
-                        scheduled += 1
+                        row = ready.popleft()
                         try:
+                            # A scheduled attempt supersedes any older completion proof.
+                            # Invalidate before prefetch POST too, so a failed overwrite
+                            # cannot later be mistaken for the previous successful run.
+                            paths = build_output_paths(root, row["source_group"], row["video_rel_path"], args.save_json)
+                            paths["marker"].unlink(missing_ok=True)
                             mode, _duration = _resolve_transcribe_mode(row, Path(row["audio_path"]), args)
                             if not args.overwrite and row["asr_task_id"] and row["asr_status"] in ("running", "queued"):
                                 mode = "async"
@@ -1969,8 +2017,15 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
         if db.public_snapshot:
             print("Public archive index: no local execution state to reconcile.")
             return 0
-        for row in db.all_items(args.group):
+        all_rows = db.all_items()
+        rows = [row for row in all_rows if not args.group or row["source_group"] == args.group]
+        conflicts = transcript_output_conflicts(all_rows, Path(args.output_dir).resolve())
+        conflicts.intersection_update(int(row["id"]) for row in rows)
+        for row in rows:
             item_id = int(row["id"])
+            if item_id in conflicts:
+                print(f"[CONFLICT] {item_id} {row['video_rel_path']}: output path collision; repair ownership before reconcile")
+                continue
             action = None
             reason = None
             video = Path(row["video_path"])
@@ -1985,7 +2040,7 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
                     db.adopt_legacy(item_id)
                     print("  Adopted current source/audio as a baseline; historical ASR parameters remain unverified.")
                     changes += 1
-            if action is None and row["asr_status"] in ("done", "running", "queued", "failed") and audio and audio.is_file():
+            if action is None and row["asr_status"] in ("pending", "done", "running", "queued", "failed") and audio and audio.is_file():
                 if row["txt_path"] and row["srt_path"]:
                     txt, srt = Path(row["txt_path"]), Path(row["srt_path"])
                 else:
@@ -1995,7 +2050,8 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
                 if row["json_path"]:
                     paths["json"] = Path(row["json_path"])
                 store = TranscriptStore(paths)
-                if row["asr_fingerprint"] and store.valid(file_fingerprint(audio), row["asr_fingerprint"]):
+                committed = store.committed_paths(file_fingerprint(audio), row["asr_fingerprint"], audio)
+                if committed:
                     if row["asr_status"] != "done":
                         action, reason = "complete", "valid committed files found"
                 elif row["asr_status"] == "done":
@@ -2012,12 +2068,9 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
                     elif action == "asr":
                         db.invalidate_asr(item_id, reason)
                     else:
-                        marker = store.read_marker()
-                        json_file = marker.get("files", {}).get("json") if marker else None
-                        json_path = txt.parent / json_file["name"] if json_file else None
-                        db.mark_asr_done(item_id, txt_path=txt, srt_path=srt, json_path=json_path)
-        print(f"Reconcile: {changes} action(s); {'applied' if args.apply else 'dry run, use --apply to write'}.")
-        return 0
+                        db.mark_asr_done(item_id, txt_path=committed["txt"], srt_path=committed["srt"], json_path=committed.get("json"))
+        print(f"Reconcile: {changes} action(s), {len(conflicts)} conflicting item(s); {'applied' if args.apply else 'dry run, use --apply to write'}.")
+        return 2 if conflicts else 0
     finally:
         db.close()
 

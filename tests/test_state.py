@@ -56,6 +56,27 @@ class StateTests(unittest.TestCase):
         self.assertIsNone(row['asr_task_id'])
         self.assertEqual(row['asr_phase'], 'submitting')
 
+    def test_attempt_persists_request_identity_with_submission_phase(self):
+        self.db.mark_asr_started(self.item_id, mode='async', server_url='http://fixture',
+                                 fingerprint='request-v1', status='queued')
+        row = self.db.get_item(self.item_id)
+        self.assertEqual(row['asr_fingerprint'], 'request-v1')
+        self.assertEqual(row['asr_phase'], 'submitting')
+        self.assertEqual(row['asr_attempts'], 1)
+        self.assertIsNone(row['asr_task_id'])
+
+    def test_audio_invalidation_rolls_back_both_stages_on_failure(self):
+        self.mark_done()
+        with self.db._lock, self.db.conn:
+            self.db.conn.execute("""CREATE TRIGGER fail_invalidation BEFORE UPDATE OF asr_status ON media_items
+                WHEN NEW.asr_status='pending' BEGIN SELECT RAISE(ABORT, 'injected write failure'); END""")
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.db.invalidate_audio(self.item_id, 'changed')
+        row = self.db.get_item(self.item_id)
+        self.assertEqual(row['audio_status'], 'done')
+        self.assertEqual(row['asr_status'], 'done')
+        self.assertIsNotNone(row['audio_fingerprint'])
+
     def test_reset_audio_invalidates_completed_transcription_immediately(self):
         self.mark_done()
         self.assertEqual(self.db.reset_items('audio', ['done']), 1)

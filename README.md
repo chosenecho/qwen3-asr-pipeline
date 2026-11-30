@@ -85,7 +85,11 @@ python asr_pipeline.py transcribe --group my_channel --poll-retries 3
 
 重新扫描发现视频变化或切换提取 preset 时，下游状态失效。转写参数改变会使已完成的新格式结果失效；仍在运行的任务则保留原身份，替换前使用显式 `--overwrite`。轮询暂时超时、429/5xx、等待时间耗尽及本地写入失败都会保留已知任务，重跑继续取结果。上传响应丢失或提交过程中退出会进入 `submission_unknown`，先核实远端，再用 `reset` 或 `--overwrite` 重建；这两种显式操作可能产生重复远端计算。没有服务端幂等键时，不承诺严格一次执行。
 
-每条转写增加隐藏的 `.<stem>.complete.json`，记录产物摘要；标记最后写入，数据库完成后才清理远端任务。`lecture.part1.mp4` 对应 `lecture.part1.txt`；多个输入生成同一路径时，在请求前报告冲突。完成标记有效但数据库未记入时，`reconcile --apply` 可补记；缺失或改动产物则重置为待处理。已有结果未保存 JSON 时，新增 `--save-json` 会报告缺口，需显式 `--overwrite` 重建。
+每条转写增加隐藏的 `.<stem>.complete.json`，记录产物摘要；标记最后写入，数据库完成后才清理远端任务。`lecture.part1.mp4` 对应 `lecture.part1.txt`；多个输入生成同一路径时，在请求前报告冲突，`reconcile` 也会报告冲突并保留这些条目的原状态。
+
+完成标记有效但数据库未记入时，直接重跑 `transcribe` 会先核对当前请求指纹、输入路径、产物名称和摘要，再补记完成。该恢复覆盖 pending/failed/running/queued，普通、预上传和 watch 路径遵循相同规则；整条恢复不发 HTTP 请求（包括 DELETE），不增加尝试次数，保留已知 task ID，计入本次完成数及 `--limit`。`--no-retry-failed` 仍排除 failed 条目。补记数据库再次失败会保留文件并以非零状态退出，继续重跑即可；也可用本地、默认 dry-run 的 `reconcile --apply` 补记。
+
+`--overwrite` 和清除请求身份的 `reset` 会启动新尝试；发请求前撤销旧完成标记，保留旧正文文件，避免失败重建被旧标记误认成成功。缺失请求身份、参数变化或摘要失配的文件不用于自动补记。已有完成结果未保存 JSON 时，新增 `--save-json` 会报告缺口，需显式 `--overwrite` 重建。
 
 历史结果没有指纹和完成标记，CLI 会标注未验证并保留它们。可用 `reconcile --apply --adopt-legacy` 将当前视频/音频建立为基线；这不验证历史 ASR 参数。显式 `transcribe --overwrite` 可生成可校验的新结果。历史远端任务参数未记录时也需核实后显式重建。
 
@@ -108,6 +112,8 @@ python asr_pipeline.py transcribe --group my_channel --poll-retries 3
 ## Pi 扩展（`.pi/extensions/qwen-asr.ts`）
 
 给 Pi Coding Agent 用的单文件扩展，不依赖 SQLite，适合对任意本地文件或目录直接跑转写（默认并发 3，结果默认输出在音频同目录）。只有输入/请求指纹和全部产物摘要匹配完成标记时才自动跳过；旧产物或标记失配会提示用 `--overwrite` 重建。异步任务在本地提交成功后默认删除，`--keep-remote-task` 可保留；Pi 的异步任务暂不支持跨进程持久化恢复。
+
+取消发生在推理、字幕下载或本地提交前时，Pi 停止领取后续文件，当前条目标记为中断并保留已知 task ID；该任务保留在远端。提交一旦开始，会完成文件替换与标记协议，成功仍记为 done，真实写入错误则保留未完成状态。普通字幕请求失败仍使用本地 SRT 回退。Python 与 Pi 都拒绝响应中的失败状态、`success: false` 和已选文本字段的非字符串值，保留显式静音与纯文本五秒字幕回退。
 
 - **当前目录启用**：在仓库根目录运行 `pi` 自动加载。
 - **全局启用**：软链或复制到 `~/.pi/agent/extensions/qwen-asr.ts`。
@@ -144,7 +150,11 @@ python scripts/release_artifacts.py publish --tag v2026.11 --title "Transcripts 
 python scripts/release_artifacts.py restore release_dist
 ```
 
-恢复默认要求 `MANIFEST.json` 和 `SHA256SUMS.txt`，先校验清单及全部声明资产，再暂存解包并替换目标；缺少任一分卷会在覆盖前终止，额外旧归档会忽略。`--skip-verify` 只跳摘要，仍检查清单、文件集合、大小与路径。恢复需要带 `tarfile.data_filter` 的 Python（3.12+ 或发行版补丁 3.10.12+），并保留显式路径检查与 `filter="data"`。
+恢复入口先检查运行环境和路径冲突，再回滚目标目录的旧未完成事务；新下载目录缺少清单、分卷或存在坏摘要时，旧事务仍会先恢复。新源位于目标 `.release-restore/` 工作目录内会提前报冲突，以保留该源；旧回滚失败则保留日志并停止。没有旧事务时，坏新源会保持现有目标原样，也不会创建尚不存在的目标目录。
+
+新批次默认要求 `MANIFEST.json` 和 `SHA256SUMS.txt`，校验清单及全部声明资产后才暂存解包并替换目标；缺少任一分卷会在新批次覆盖前终止，额外旧归档会忽略。`--skip-verify` 只跳摘要，仍检查清单、文件集合、大小与路径。恢复需要带 `tarfile.data_filter` 的 Python（3.12+ 或发行版补丁 3.10.12+），并保留显式路径检查与 `filter="data"`。
+
+执行 `package` / `publish` 前暂停源转写目录的写入进程，确保打包期间文件集合与内容稳定；完成标记不参与归档，历史未带标记的文本仍按原规则打包。
 
 打包成功后保留上一批到输出目录的 `.previous` 兄弟目录。恢复使用 `.release-restore/` 日志与备份，中断后下次恢复会先回滚未完成操作。多文件替换没有全局原子性，恢复期间应暂停目标目录的读写进程；数据库存在 WAL/SHM/journal sidecar 时会停止。私有快照中的绝对路径仍依赖原机器，跨 Windows/Linux 使用需要路径映射。公共快照的正文、标题和相对文件名保留原内容，字段脱敏不代表内容匿名化。
 
