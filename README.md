@@ -4,7 +4,7 @@
 
 ## 为什么用这套脚本
 
-- **零 Python 第三方依赖**：`asr_pipeline.py` 和 `scripts/release_artifacts.py` 只用 Python 3.10+ 标准库和 `ffmpeg` / `ffprobe`，在 Windows 和 Linux 服务器上直接跑，不用配虚拟环境。
+- **零 Python 第三方依赖**：`asr_pipeline.py` 和 `scripts/release_artifacts.py` 只用 Python 3.10+ 标准库和 `ffmpeg` / `ffprobe`，通过 uv 统一管理 Windows 和 Linux 上的运行环境。
 - **SQLite WAL 断点续跑**：任务 ID、请求指纹与执行阶段持久化；轮询临时失败后重跑继续原任务。提交响应丢失时标记为“结果未知”，待核实后显式重建，避免自动重复上传。
 - **结果有效性检查**：输入与参数指纹检测过期状态，转写产物以摘要和完成标记确认整套写入；多点文件名保留完整，同名目标在发起请求前报告冲突。
 - **边提边转 + 预上传**：`extract` 和 `transcribe --watch` 可同时跑；`--prefetch` 会在当前推理结束前预先提交下一条异步任务，减少网络等待空窗。
@@ -12,26 +12,29 @@
 
 ## 环境要求与快速开始
 
-依赖：**Python 3.10+**、`ffmpeg` / `ffprobe`（需在 `PATH` 中）。按需可选：`gh` CLI（发布 GitHub Releases）、[Pi Coding Agent](https://github.com/badlogic/pi-mono)（使用 `.pi/extensions/qwen-asr.ts`）。
+依赖：[uv](https://docs.astral.sh/uv/getting-started/installation/)、`ffmpeg` / `ffprobe`（需在 `PATH` 中）。项目兼容 **Python 3.10+**，默认使用 Python 3.12，uv 可自动安装所需解释器。按需可选：`gh` CLI（发布 GitHub Releases）、[Pi Coding Agent](https://github.com/badlogic/pi-mono)（使用 `.pi/extensions/qwen-asr.ts`）。
 
 ```bash
 git clone https://github.com/chosenecho/qwen3-asr-pipeline.git
 cd qwen3-asr-pipeline
+uv sync --locked
 cp .env.example .env
 # 编辑 .env，填入 ASR_BASE_URL（或 ASR_MODAL_*）
 
 # 1. 检查端点配置
-python asr_pipeline.py endpoints
+uv run python asr_pipeline.py endpoints
 
 # 2. 提取音频（默认 16kHz 单声道 48kbps MP3，写入 data/audio/<group>/）
-python asr_pipeline.py extract ./videos/my_channel --workers 8
+uv run python asr_pipeline.py extract ./videos/my_channel --workers 8
 
 # 3. 批量转写（输出 .txt + .srt 到 data/transcripts/<group>/）
-python asr_pipeline.py transcribe --group my_channel --concurrency 4
+uv run python asr_pipeline.py transcribe --group my_channel --concurrency 4
 
 # 4. 查看进度
-python asr_pipeline.py status
+uv run python asr_pipeline.py status
 ```
+
+`uv sync --locked` 按锁文件创建项目虚拟环境；后续 `uv run` 自动使用该环境，无需手动激活。Python 脚本仍只依赖标准库，可在已有 Python 3.10+ 环境中直接运行。`ffmpeg` / `ffprobe`、`gh` 和 Pi 需另行安装。
 
 `status` 输出示例：
 
@@ -50,35 +53,35 @@ Group: my_channel (total=105)
 
 ```bash
 # 提取音频：--preset 支持 asr-mp3（默认）/ copy（无损 .m4a）/ opus / wav
-python asr_pipeline.py extract ./videos/my_channel --preset asr-mp3 --workers 8
+uv run python asr_pipeline.py extract ./videos/my_channel --preset asr-mp3 --workers 8
 
 # 走 Modal 端点转写，同时保存原始词级 JSON，并监听 extract 新产出的音频
-python asr_pipeline.py transcribe --endpoint modal --group my_channel --concurrency 4 --save-json --watch
+uv run python asr_pipeline.py transcribe --endpoint modal --group my_channel --concurrency 4 --save-json --watch
 
 # 校验端点 /health 连通性（注意：对 Modal 端点执行会唤醒远端容器）
-python asr_pipeline.py endpoints --endpoint modal --check
+uv run python asr_pipeline.py endpoints --endpoint modal --check
 
 # 查看指定状态条目，或重置失败/卡住的任务
-python asr_pipeline.py list --group my_channel --asr-status failed --limit 20
-python asr_pipeline.py reset --stage asr --status failed,running --group my_channel
+uv run python asr_pipeline.py list --group my_channel --asr-status failed --limit 20
+uv run python asr_pipeline.py reset --stage asr --status failed,running --group my_channel
 ```
 
-转写路由规则：`--mode auto`（默认）将时长 `<= 150s`（或无法探测时长且体积 `<= 3 MiB`）的音频发往同步接口 `POST /v1/asr/transcribe`，更长音频发往异步接口 `POST /v1/asr/tasks`，完成后自动 `DELETE` 远端任务（传 `--keep-remote-task` 可保留）。完整参数见 `python asr_pipeline.py <子命令> --help`。
+转写路由规则：`--mode auto`（默认）将时长 `<= 150s`（或无法探测时长且体积 `<= 3 MiB`）的音频发往同步接口 `POST /v1/asr/transcribe`，更长音频发往异步接口 `POST /v1/asr/tasks`，完成后自动 `DELETE` 远端任务（传 `--keep-remote-task` 可保留）。完整参数见 `uv run python asr_pipeline.py <子命令> --help`。
 
 ### 状态核对、迁移与失败恢复
 
 ```bash
 # 只核对本地状态和文件，不发网络请求
-python asr_pipeline.py reconcile --group my_channel
+uv run python asr_pipeline.py reconcile --group my_channel
 
 # 应用缺失/过期产物的状态修复
-python asr_pipeline.py reconcile --group my_channel --apply
+uv run python asr_pipeline.py reconcile --group my_channel --apply
 
 # 自定义转写输出目录时，也用该目录查找尚未记入数据库的完成标记
-python asr_pipeline.py reconcile --output-dir ./outputs --apply
+uv run python asr_pipeline.py reconcile --output-dir ./outputs --apply
 
 # 轮询临时失败可直接重跑，仍使用原 task ID
-python asr_pipeline.py transcribe --group my_channel --poll-retries 3
+uv run python asr_pipeline.py transcribe --group my_channel --poll-retries 3
 ```
 
 首次打开旧数据库会先在同级 `.migration-backups/` 生成私有备份，再迁移到 schema v1。新字段记录视频、音频与请求指纹及 ASR 阶段；指纹使用大小、修改时间和处理参数，不扫描整个视频内容。内容变化但大小和修改时间都保持的情况，需要显式重建。
@@ -141,13 +144,13 @@ python asr_pipeline.py transcribe --group my_channel --poll-retries 3
 
 ```bash
 # 本地打包到 release_dist/
-python scripts/release_artifacts.py package
+uv run python scripts/release_artifacts.py package
 
 # 打包并顺序上传到 GitHub Release（按 SHA-256 断点续传与重试）
-python scripts/release_artifacts.py publish --tag v2026.11 --title "Transcripts Release v2026.11"
+uv run python scripts/release_artifacts.py publish --tag v2026.11 --title "Transcripts Release v2026.11"
 
 # 从 Release 下载压缩包与 SHA256SUMS.txt 到 release_dist/ 后校验并恢复到 data/
-python scripts/release_artifacts.py restore release_dist
+uv run python scripts/release_artifacts.py restore release_dist
 ```
 
 恢复入口先检查运行环境和路径冲突，再回滚目标目录的旧未完成事务；新下载目录缺少清单、分卷或存在坏摘要时，旧事务仍会先恢复。新源位于目标 `.release-restore/` 工作目录内会提前报冲突，以保留该源；旧回滚失败则保留日志并停止。没有旧事务时，坏新源会保持现有目标原样，也不会创建尚不存在的目标目录。
@@ -166,11 +169,13 @@ python scripts/release_artifacts.py restore release_dist
 - **代码约定与 Agent 指南**：见 [`AGENTS.md`](AGENTS.md)。
 - **许可证**：仓库尚未添加 `LICENSE` 文件。
 
+使用 uv 管理项目环境与 Python 依赖：`uv add <包名>` 添加运行依赖，`uv add --dev <包名>` 添加开发依赖，`uv lock` 更新锁文件。依赖变更时一并提交 `pyproject.toml` 与 `uv.lock`；当前两个 Python 脚本保持标准库实现，运行与测试依赖列表均为空。`.python-version` 指定默认 Python 3.12；验证其他兼容版本时可用 `uv run --python 3.10 python -m unittest discover -s tests -v`。
+
 本地回归测试使用临时数据库和模拟网络：
 
 ```bash
-python -m unittest discover -s tests -v
-python -m py_compile asr_pipeline.py scripts/release_artifacts.py
+uv run python -m unittest discover -s tests -v
+uv run python -m py_compile asr_pipeline.py scripts/release_artifacts.py
 node --test tests/test_pi_contract.mjs
 ```
 

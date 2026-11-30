@@ -4,6 +4,7 @@ release_dist/
 *.db
 *.db-wal
 *.db-shm
+.venv/
 __pycache__/
 *.pyc
 .archify/

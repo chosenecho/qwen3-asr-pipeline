@@ -51,15 +51,17 @@ Constraints:
 
 ## Verification Commands
 
+Use `uv sync --locked` to prepare the project environment. Keep `pyproject.toml` and `uv.lock` in sync when changing dependencies. The default Python is 3.12; preserve Python 3.10+ compatibility and the stdlib-only script constraint.
+
 Run after any edit to Python scripts:
 
 ```bash
-python -m py_compile asr_pipeline.py scripts/release_artifacts.py
-python asr_pipeline.py endpoints
-python asr_pipeline.py status
+uv run python -m py_compile asr_pipeline.py scripts/release_artifacts.py
+uv run python asr_pipeline.py endpoints
+uv run python asr_pipeline.py status
 ```
 
-Use `--db <temporary-path>` for status/smoke checks to avoid the user's live DB. Run `python -m unittest discover -s tests -v` for state/output/recovery/release regressions and `node --test tests/test_pi_contract.mjs` (Node 24+) for the offline Pi contract. Tests use stdlib, temporary files and mocked network; Pi uses built-in TypeScript stripping, not a full `tsc` check.
+Use `--db <temporary-path>` for status/smoke checks to avoid the user's live DB. Run `uv run python -m unittest discover -s tests -v` for state/output/recovery/release regressions and `node --test tests/test_pi_contract.mjs` (Node 24+) for the offline Pi contract. Tests use stdlib, temporary files and mocked network; Pi uses built-in TypeScript stripping, not a full `tsc` check.
 
 ## Secrets, Billing & Deployment Guardrails
 
