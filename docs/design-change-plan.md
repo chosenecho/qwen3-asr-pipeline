@@ -207,13 +207,14 @@ Windows/Linux 下对多个文件和现有目录替换没有统一的全局原子
 
 ## 8. 验证与完成标准
 
-建议实施后的本地验证命令：
+以下命令已同步为当前 uv 工作流（默认 Python 3.12），在仓库根目录执行；第 10 节保留当时的验证记录。环境维护和服务器部署见 [README](../README.md#uv-环境维护与服务器部署)。
 
 ```bash
-python -m unittest discover -s tests -v
-python -m py_compile asr_pipeline.py scripts/release_artifacts.py
-python asr_pipeline.py endpoints
-python asr_pipeline.py --db /path/to/throwaway.db status
+uv sync --locked
+uv run python -m unittest discover -s tests -v
+uv run python -m py_compile asr_pipeline.py scripts/release_artifacts.py
+uv run python asr_pipeline.py endpoints
+uv run python asr_pipeline.py --db /path/to/throwaway.db status
 ```
 
 自动测试只使用临时目录、临时数据库和模拟网络；最后一条命令在 Windows 使用 Windows 临时路径。端点列举不带 --check。真实音频与远端联调另做显式验证，并分别在 Windows Python 3.12 和目标 Ubuntu Python 3.10.12 环境执行。启动时检查 tarfile data filter 能力，保留显式路径校验和 data filter。

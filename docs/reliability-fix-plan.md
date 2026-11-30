@@ -192,12 +192,15 @@
 
 ### 验证命令
 
+以下命令已同步为当前 uv 工作流，在仓库根目录执行；第 8 节保留实施时的原始命令与验证结果。环境维护和服务器部署见 [README](../README.md#uv-环境维护与服务器部署)。
+
 ```bash
-python -m unittest discover -s tests -v
+uv sync --locked
+uv run python -m unittest discover -s tests -v
 node --test tests/test_pi_contract.mjs
-python -m py_compile asr_pipeline.py scripts/release_artifacts.py
-python asr_pipeline.py endpoints
-python asr_pipeline.py --db <临时目录>/pipeline.db status
+uv run python -m py_compile asr_pipeline.py scripts/release_artifacts.py
+uv run python asr_pipeline.py endpoints
+uv run python asr_pipeline.py --db <临时目录>/pipeline.db status
 git diff --check
 ```
 

@@ -163,6 +163,26 @@ uv run python scripts/release_artifacts.py restore release_dist
 
 新 GitHub Release 先创建草稿，资产验证完成后再发布；已有公开 Release 更新时清单最后上传，短暂不一致应校验失败后重新下载。常规本地验证不会调用发布操作。
 
+## uv 环境维护与服务器部署
+
+`pyproject.toml` 声明 Python 兼容范围和依赖，`uv.lock` 记录解析结果，`.python-version` 指定默认 Python 3.12。当前使用 `package = false` 的脚本项目模式，`uv sync` 创建 `.venv/`，不构建或安装本项目为 Python 分发包。
+
+拉取更新后，在仓库根目录运行 `uv sync --locked`；锁文件与项目声明不一致时应先核对变更，再执行 `uv lock` 更新并一并提交。`.venv/` 是本机生成的环境，跨机器部署时重新创建。
+
+在 Linux 服务器部署时，将源码连同上述三个配置文件一起传入，安装 uv 与 `ffmpeg` / `ffprobe`，配置 `.env` 并设置权限：
+
+```bash
+cd /path/to/qwen3-asr-pipeline
+chmod 600 .env
+uv sync --locked
+uv run --locked python asr_pipeline.py endpoints
+uv run --locked python asr_pipeline.py status
+```
+
+服务器不能直连 GitHub 时，可传输 `git bundle` 并设置 `git config core.fileMode false`。如果服务器已安装兼容的系统 Python，可用 `uv sync --locked --offline --python /usr/bin/python3` 创建环境，后续运行也显式使用 `uv run --locked --offline --python /usr/bin/python3 python asr_pipeline.py status`。该离线路径适用于当前零第三方依赖的项目；uv 和兼容的解释器需提前安装。
+
+Ubuntu 22.04 如需验证发行版补丁 Python 3.10.12，应显式选择 `/usr/bin/python3`；仅写 `--python 3.10` 可能选择 uv 管理的其他补丁版本。归档恢复还要求该解释器具备 `tarfile.data_filter`，见前文恢复说明。使用默认 Python 3.12 的运行命令前，执行 `uv sync --locked` 切回默认环境。
+
 ## 项目状态与开发
 
 - **维护状态**：个人自用工具，随实际转写与部署需求维护。API 契约绑定 Qwen3-ASR HTTP 服务（`/health`、`/v1/asr/transcribe`、`/v1/asr/tasks`）。
