@@ -6,13 +6,24 @@ import { stripTypeScriptTypes } from 'node:module';
 import { readFile, writeFile, mkdir, mkdtemp, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import * as fs from 'node:fs/promises';
 
 const sourceUrl = new URL('../.pi/extensions/qwen-asr.ts', import.meta.url);
 const original = await readFile(sourceUrl, 'utf8');
 const source = stripTypeScriptTypes(original)
   .replace('import { Type } from "@sinclair/typebox";', 'const Type = new Proxy({}, { get: (_, method) => (...args) => ({ method, args }) });')
   .replaceAll('import.meta.url', JSON.stringify(sourceUrl.href));
-const extension = await import(`data:text/javascript;base64,${Buffer.from(source + '\nexport { parseAsrJson, segmentsToSrt, runBatch, defaultOptions, parseCommandArgs, buildOutputPaths, completionIdentity, hasValidCompletion };').toString('base64')}`);
+async function loadExtension(fsOverrides) {
+  // Replace only the filesystem adapter: exercise runBatch and the real commit protocol.
+  const key = `__piAsrFs${Math.random()}`;
+  globalThis[key] = { ...fs, ...fsOverrides };
+  const adapted = source.replace(/import \{ ([^}]+) \} from "node:fs\/promises";/,
+    (_, names) => `const { ${names} } = globalThis[${JSON.stringify(key)}];`);
+  try {
+    return await import(`data:text/javascript;base64,${Buffer.from(adapted + '\nexport { parseAsrJson, segmentsToSrt, runBatch, defaultOptions, parseCommandArgs, buildOutputPaths, completionIdentity, hasValidCompletion };').toString('base64')}`);
+  } finally { delete globalThis[key]; }
+}
+const extension = await loadExtension();
 const cases = JSON.parse(await readFile(new URL('./fixtures/asr_cases.json', import.meta.url), 'utf8'));
 
 for (const fixture of cases) {
@@ -175,6 +186,181 @@ test('partial local replacement leaves no marker and never deletes remote result
   await assert.rejects(stat(paths.marker), { code: 'ENOENT' });
   assert.equal(await readFile(paths.txt, 'utf8'), 'hello\n');
 }));
+
+test('HTTP 200 failure JSON never replaces historical outputs or makes a second POST', async () => sandbox(async (dir) => {
+  const input = path.join(dir, 'clip.wav');
+  await writeFile(input, 'audio');
+  const options = opts(input, { overwrite: true, saveJson: true });
+  globalThis.fetch = async () => json(transcript);
+  assert.equal((await extension.runBatch(options, dir))[0].status, 'done');
+  const paths = extension.buildOutputPaths(input, dir);
+  const before = await Promise.all(Object.values(paths).map((file) => readFile(file)));
+  for (const fixture of cases.filter((item) => item.error)) {
+    let posts = 0;
+    globalThis.fetch = async (_, init) => { assert.equal(init.method, 'POST'); posts++; return json(fixture.payload); };
+    const outcome = (await extension.runBatch(options, dir))[0];
+    assert.equal(outcome.status, 'failed', fixture.name);
+    assert.match(outcome.error, /protocol error/i);
+    assert.equal(posts, 1);
+    assert.deepEqual(await Promise.all(Object.values(paths).map((file) => readFile(file))), before);
+  }
+}));
+
+test('failure response on a fresh input leaves no completion marker or output files', async () => sandbox(async (dir) => {
+  const input = path.join(dir, 'clip.wav');
+  await writeFile(input, 'audio');
+  let posts = 0;
+  globalThis.fetch = async () => { posts++; return json({ status: 'completed', result: { success: false, text: 'discard' } }); };
+  assert.equal((await extension.runBatch(opts(input, { saveJson: true }), dir))[0].status, 'failed');
+  assert.equal(posts, 1);
+  for (const output of Object.values(extension.buildOutputPaths(input, dir))) await assert.rejects(stat(output), { code: 'ENOENT' });
+}));
+
+test('explicit single file accepts a non-audio suffix and cancellation at progress prevents HTTP', async () => sandbox(async (dir) => {
+  const input = path.join(dir, 'selected.bin');
+  await writeFile(input, 'audio');
+  globalThis.fetch = async () => json(transcript);
+  assert.equal((await extension.runBatch(opts(input), dir))[0].status, 'done');
+  const controller = new AbortController();
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; throw new Error('unexpected HTTP'); };
+  const outcomes = await extension.runBatch(opts(input, { overwrite: true }), dir, () => controller.abort(), controller.signal);
+  assert.equal(outcomes[0].status, 'failed');
+  assert.match(outcomes[0].error, /abort|中断/i);
+  assert.equal(requests, 0);
+}));
+
+for (const stage of ['poll', 'subtitle-fetch', 'subtitle-body', 'subtitle-abort-error', 'identity']) {
+  for (const keepRemoteTask of [false, true]) {
+    test(`runBatch cancellation at ${stage}; keepRemoteTask=${keepRemoteTask}`, async () => sandbox(async (dir) => {
+      const input = path.join(dir, 'a.wav');
+      await writeFile(input, 'audio');
+      await writeFile(path.join(dir, 'b.wav'), 'audio');
+      const controller = new AbortController();
+      const abort = () => { controller.abort(); throw new DOMException('Aborted', 'AbortError'); };
+      let identities = 0;
+      const subject = await loadExtension({
+        realpath: async (...args) => {
+          const result = await fs.realpath(...args);
+          if (++identities === 2 && stage === 'identity') controller.abort();
+          return result;
+        },
+      });
+      let posts = 0;
+      let deletes = 0;
+      globalThis.fetch = async (url, init = {}) => {
+        if (init.method === 'POST') { posts++; return json({ task_id: 'retained/1' }); }
+        if (init.method === 'DELETE') { deletes++; return new Response(null, { status: 204 }); }
+        if (String(url).includes('/subtitle?')) {
+          if (stage === 'subtitle-fetch') abort();
+          if (stage === 'subtitle-abort-error') throw new DOMException('Aborted', 'AbortError');
+          if (stage === 'subtitle-body') return { ok: true, text: async () => abort() };
+          return new Response(null, { status: 404 });
+        }
+        if (stage === 'poll') abort();
+        return json({ status: 'completed', result: transcript });
+      };
+      const outcomes = await subject.runBatch(opts(dir, { mode: 'async', concurrency: 1, keepRemoteTask }), dir, undefined, controller.signal);
+      assert.equal(outcomes.length, 1);
+      assert.equal(outcomes[0].status, 'failed');
+      assert.match(outcomes[0].error, /abort|中断/i);
+      assert.match(outcomes[0].error, /retained\/1/);
+      assert.equal(posts, 1);
+      assert.equal(deletes, 0);
+      for (const file of [input, path.join(dir, 'b.wav')]) {
+        for (const output of Object.values(subject.buildOutputPaths(file, dir))) await assert.rejects(stat(output), { code: 'ENOENT' });
+      }
+    }));
+  }
+}
+
+test('cancellation before runBatch and both execute layouts makes zero HTTP and no outputs', async () => sandbox(async (dir) => {
+  const input = path.join(dir, 'clip.wav');
+  await writeFile(input, 'audio');
+  const controller = new AbortController();
+  controller.abort();
+  let requests = 0;
+  globalThis.fetch = async () => { requests++; throw new Error('unexpected HTTP'); };
+  await assert.rejects(extension.runBatch(opts(input), dir, undefined, controller.signal), /abort|中断/i);
+  let tool;
+  extension.default({ registerTool(value) { tool = value; }, registerCommand() {} });
+  const params = { inputPath: input, mode: 'sync', baseUrl: 'http://asr.invalid' };
+  await assert.rejects(tool.execute('id', params, controller.signal, () => {}, { cwd: dir }), /abort|中断/i);
+  await assert.rejects(tool.execute('id', params, () => {}, { cwd: dir }, controller.signal), /abort|中断/i);
+  assert.equal(requests, 0);
+  for (const output of Object.values(extension.buildOutputPaths(input, dir))) await assert.rejects(stat(output), { code: 'ENOENT' });
+}));
+
+for (const failure of ['HTTP', 'transport', 'body']) {
+  test(`ordinary subtitle ${failure} failure falls back and commits`, async () => sandbox(async (dir) => {
+    const input = path.join(dir, 'clip.wav');
+    await writeFile(input, 'audio');
+    let deletes = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      if (init.method === 'POST') return json({ task_id: 'fallback' });
+      if (init.method === 'DELETE') { deletes++; return new Response(null, { status: 204 }); }
+      if (String(url).includes('/subtitle?')) {
+        if (failure === 'transport') throw new TypeError('network failed');
+        if (failure === 'body') return { ok: true, text: async () => { throw new TypeError('body failed'); } };
+        return new Response(null, { status: 503 });
+      }
+      return json({ status: 'completed', result: transcript });
+    };
+    assert.equal((await extension.runBatch(opts(input, { mode: 'async' }), dir))[0].status, 'done');
+    assert.equal(await readFile(path.join(dir, 'clip.srt'), 'utf8'), '1\n00:00:00,000 --> 00:00:01,000\nhello\n');
+    assert.equal(deletes, 1);
+  }));
+}
+
+for (const [ioFailure, keepRemoteTask] of [[false, false], [false, true], [true, false], [true, true]]) {
+  test(`cancel after commit starts preserves protocol; I/O failure=${ioFailure}; keepRemoteTask=${keepRemoteTask}`, async () => sandbox(async (dir) => {
+    const input = path.join(dir, 'a.wav');
+    await writeFile(input, 'audio');
+    await writeFile(path.join(dir, 'b.wav'), 'audio');
+    const controller = new AbortController();
+    let cancelled = false;
+    const subject = await loadExtension({
+      writeFile: async (...args) => {
+        if (!cancelled && String(args[0]).includes('.tmp-')) { cancelled = true; controller.abort(); }
+        return fs.writeFile(...args);
+      },
+      rename: async (...args) => {
+        if (ioFailure && String(args[1]).endsWith('.srt')) throw new Error('injected disk failure');
+        return fs.rename(...args);
+      },
+    });
+    let posts = 0;
+    let deletes = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      if (init.method === 'POST') { posts++; return json({ task_id: 'commit-task' }); }
+      if (init.method === 'DELETE') { deletes++; throw new DOMException('Aborted', 'AbortError'); }
+      if (String(url).includes('/subtitle?')) return new Response(null, { status: 404 });
+      return json({ status: 'completed', result: transcript });
+    };
+    const options = opts(dir, { mode: 'async', concurrency: 1, saveJson: true, keepRemoteTask });
+    const outcomes = await subject.runBatch(options, dir, undefined, controller.signal);
+    assert.equal(cancelled, true);
+    assert.equal(outcomes.length, 1);
+    assert.equal(outcomes[0].status, ioFailure ? 'failed' : 'done');
+    const paths = subject.buildOutputPaths(input, dir);
+    if (ioFailure) {
+      assert.match(outcomes[0].error, /injected disk failure/);
+      await assert.rejects(stat(paths.marker), { code: 'ENOENT' });
+      assert.equal(deletes, 0);
+    } else {
+      assert.equal(await subject.hasValidCompletion(paths, await subject.completionIdentity(input, options), true), true);
+      if (keepRemoteTask) {
+        assert.equal(outcomes[0].warning, undefined);
+        assert.equal(deletes, 0);
+      } else {
+        assert.match(outcomes[0].warning, /commit-task/);
+        assert.equal(deletes, 1);
+      }
+    }
+    assert.equal(posts, 1);
+    assert.equal((await fs.readdir(dir)).some((name) => name.includes('.tmp-')), false);
+  }));
+}
 
 test('new option and both Pi execute argument layouts remain supported', async () => sandbox(async (dir) => {
   assert.equal(extension.parseCommandArgs('clip.wav --keep-remote-task --json --overwrite').keepRemoteTask, true);

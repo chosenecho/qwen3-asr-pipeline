@@ -209,6 +209,14 @@ function validateEndpointAuth(opts: BatchOptions): void {
 	}
 }
 
+function isCancellation(error: any): boolean {
+	return error?.name === "AbortError" || error?.code === "ABORT_ERR" || error?.message === "Aborted";
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+	if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
@@ -261,10 +269,13 @@ async function resolveMode(filePath: string, opts: BatchOptions): Promise<"sync"
 	return info.size > opts.asyncSizeMb * 1024 * 1024 ? "async" : "sync";
 }
 
-function normalizeSegment(item: any): TimestampSegment | null {
-	if (!item || typeof item !== "object") return null;
-	const text = String(item.text ?? item.content ?? item.word ?? item.token ?? "").trim();
-	if (!text) return null;
+function normalizeSegment(item: any, word = false): TimestampSegment | null {
+	if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+	const keys = word ? ["word", "text", "content", "token"] : ["text", "content", "word", "token"];
+	const key = keys.find((key) => key in item);
+	const value = key === undefined ? "" : item[key];
+	if (typeof value !== "string") return null;
+	const text = word ? value : value.trim();
 
 	let start = item.start ?? item.start_time ?? item.begin ?? item.offset;
 	let end = item.end ?? item.end_time ?? item.stop;
@@ -326,21 +337,19 @@ function parseAsrJson(data: any): ParsedAsrResult {
 		if (!wrapper) break;
 		payload = payload[wrapper];
 	}
+	if ("text" in payload && typeof payload.text !== "string") throw new Error("ASR protocol error: text must be a string");
 	let segments: TimestampSegment[] = [];
 	let recognized = typeof payload.text === "string";
 	for (const key of ["segments", "utterances", "sentences", "chunks", "words"]) {
 		if (!(key in payload)) continue;
 		if (!Array.isArray(payload[key])) throw new Error(`ASR protocol error: ${key} must be an array`);
 		recognized = true;
-		const normalized = payload[key].map((item: any) => {
-			const segment = normalizeSegment(item);
-			if (segment && key === "words") segment.text = String(item.word ?? item.text ?? item.content ?? item.token ?? "");
-			return segment;
-		});
+		const normalized = payload[key].map((item: any) => normalizeSegment(item, key === "words"));
 		if (normalized.some((item: TimestampSegment | null) => item === null)) {
 			throw new Error(`ASR protocol error: invalid ${key} entry`);
 		}
-		if (segments.length === 0) segments = key === "words" ? groupWordsToSegments(normalized) : normalized;
+		const nonempty = normalized.filter((item: TimestampSegment) => item.text);
+		if (segments.length === 0) segments = key === "words" ? groupWordsToSegments(nonempty) : nonempty;
 	}
 	if (!recognized) throw new Error("ASR protocol error: no transcript fields");
 	const directText = typeof payload.text === "string" ? payload.text.trim() : "";
@@ -466,63 +475,71 @@ async function transcribeAsync(
 		throw new Error(`POST /v1/asr/tasks returned no task_id: ${JSON.stringify(createJson).slice(0, 200)}`);
 	}
 
-	// 2. Poll task status until finished
-	const deadline = Date.now() + opts.taskTimeoutMs;
-	let taskJson: any = createJson;
-	while (true) {
-		if (signal?.aborted) throw new Error("Aborted");
-		if (Date.now() > deadline) {
-			throw new Error(`Task ${taskId} timed out after ${Math.round(opts.taskTimeoutMs / 1000)}s`);
-		}
-
-		const pollRes = await fetch(`${base}/v1/asr/tasks/${encodeURIComponent(String(taskId))}`, {
-			headers,
-			signal,
-		});
-		if (!pollRes.ok) {
-			const body = await pollRes.text().catch(() => "");
-			throw new Error(`GET /v1/asr/tasks/${taskId} failed (${pollRes.status}): ${body.slice(0, 300)}`);
-		}
-		taskJson = await pollRes.json();
-
-		const status = String(taskField(taskJson, ["status", "state"]) ?? "").trim().toLowerCase();
-		if (DONE_STATUSES.has(status)) {
-			break;
-		}
-		if (FAIL_STATUSES.has(status)) {
-			const errMsg = taskField(taskJson, ["error", "message"]) ?? status;
-			throw new Error(`Task ${taskId} failed: ${String(errMsg)}`);
-		}
-
-		await sleep(opts.pollIntervalMs, signal);
-	}
-
-	const parsed = parseAsrJson(taskJson);
-
-	// 3. Prefer server-exported SRT (exact server formatting), fallback to local SRT from JSON
-	let srt = "";
 	try {
-		const subRes = await fetch(
-			`${base}/v1/asr/tasks/${encodeURIComponent(String(taskId))}/subtitle?format=srt`,
-			{ headers, signal },
-		);
-		if (subRes.ok) {
-			const text = (await subRes.text()).trim();
-			if (text) srt = `${text}\n`;
-		}
-	} catch {
-		// Fallback below
-	}
-	if (!srt) {
-		srt = segmentsToSrt(parsed.segments, parsed.text);
-	}
+		// 2. Poll task status until finished
+		const deadline = Date.now() + opts.taskTimeoutMs;
+		let taskJson: any = createJson;
+		while (true) {
+			if (signal?.aborted) throw new Error("Aborted");
+			if (Date.now() > deadline) {
+				throw new Error(`Task ${taskId} timed out after ${Math.round(opts.taskTimeoutMs / 1000)}s`);
+			}
 
-	return {
-		txt: parsed.text ? `${parsed.text}\n` : "",
-		srt,
-		raw: parsed.raw,
-		taskId: String(taskId),
-	};
+			const pollRes = await fetch(`${base}/v1/asr/tasks/${encodeURIComponent(String(taskId))}`, {
+				headers,
+				signal,
+			});
+			if (!pollRes.ok) {
+				const body = await pollRes.text().catch(() => "");
+				throw new Error(`GET /v1/asr/tasks/${taskId} failed (${pollRes.status}): ${body.slice(0, 300)}`);
+			}
+			taskJson = await pollRes.json();
+
+			const status = String(taskField(taskJson, ["status", "state"]) ?? "").trim().toLowerCase();
+			if (DONE_STATUSES.has(status)) {
+				break;
+			}
+			if (FAIL_STATUSES.has(status)) {
+				const errMsg = taskField(taskJson, ["error", "message"]) ?? status;
+				throw new Error(`Task ${taskId} failed: ${String(errMsg)}`);
+			}
+
+			await sleep(opts.pollIntervalMs, signal);
+		}
+
+		const parsed = parseAsrJson(taskJson);
+
+		// 3. Prefer server-exported SRT (exact server formatting), fallback to local SRT from JSON
+		let srt = "";
+		try {
+			const subRes = await fetch(
+				`${base}/v1/asr/tasks/${encodeURIComponent(String(taskId))}/subtitle?format=srt`,
+				{ headers, signal },
+			);
+			if (subRes.ok) {
+				const text = (await subRes.text()).trim();
+				if (text) srt = `${text}\n`;
+			}
+		} catch (error) {
+			if (signal?.aborted || isCancellation(error)) throw error;
+			// Ordinary subtitle failures use the local fallback below.
+		}
+		if (!srt) {
+			srt = segmentsToSrt(parsed.segments, parsed.text);
+		}
+
+		return {
+			txt: parsed.text ? `${parsed.text}\n` : "",
+			srt,
+			raw: parsed.raw,
+			taskId: String(taskId),
+		};
+	} catch (error) {
+		if (signal?.aborted || isCancellation(error)) {
+			throw new DOMException(`Aborted; 远端任务 ${taskId} 保留`, "AbortError");
+		}
+		throw error;
+	}
 }
 
 async function collectAudioFiles(targetPath: string, recursive: boolean): Promise<string[]> {
@@ -658,6 +675,7 @@ async function runBatch(
 	onProgress?: (msg: string) => void,
 	signal?: AbortSignal,
 ): Promise<FileOutcome[]> {
+	throwIfAborted(signal);
 	validateEndpointAuth(opts);
 	const resolvedInput = path.resolve(cwd, cleanPath(opts.inputPath));
 	const inputStat = await stat(resolvedInput);
@@ -695,10 +713,11 @@ async function runBatch(
 	}
 	let nextIdx = 0;
 	let finished = 0;
+	let interrupted = false;
 
 	const worker = async () => {
 		while (true) {
-			if (signal?.aborted) return;
+			if (signal?.aborted || interrupted) return;
 			const idx = nextIdx++;
 			if (idx >= files.length) return;
 
@@ -706,6 +725,7 @@ async function runBatch(
 			const relPath = path.relative(baseInputDir, filePath);
 			const paths = targets[idx];
 			const { txt: txtPath, srt: srtPath, json: jsonPath } = paths;
+			let taskId: string | undefined;
 
 			try {
 				if (conflicts.has(idx)) throw new Error(`输出目标冲突: ${relPath}; 请分开输出目录或重命名输入`);
@@ -719,14 +739,18 @@ async function runBatch(
 					await mkdir(path.dirname(txtPath), { recursive: true });
 					const chosenMode = await resolveMode(filePath, opts);
 					onProgress?.(`[${finished}/${files.length}] 正在转写 (${chosenMode}): ${relPath}`);
+					throwIfAborted(signal);
 
 					const result =
 						chosenMode === "async"
 							? await transcribeAsync(filePath, opts, signal)
 							: await transcribeSync(filePath, opts, signal);
 
+					taskId = result.taskId;
 					const after = await completionIdentity(filePath, opts);
 					if (after.source_fingerprint !== identity.source_fingerprint) throw new Error("输入在转写过程中发生变化；远端任务保留");
+					// The final cancellation checkpoint: once commit starts, finish its protocol.
+					throwIfAborted(signal);
 					await commitTranscript(paths, identity, result, opts.saveJson);
 					let cleanupWarning: string | undefined;
 					if (result.taskId && !opts.keepRemoteTask) {
@@ -752,10 +776,13 @@ async function runBatch(
 					};
 				}
 			} catch (err) {
+				const cancelled = signal?.aborted || isCancellation(err);
+				if (cancelled) interrupted = true;
+				const message = err instanceof Error ? err.message : String(err);
 				outcomes[idx] = {
 					input: filePath,
 					status: "failed",
-					error: err instanceof Error ? err.message : String(err),
+					error: cancelled ? `本次转写中断 (Aborted)${taskId ? `；远端任务 ${taskId} 保留` : ""}: ${message}` : message,
 				};
 			} finally {
 				finished++;

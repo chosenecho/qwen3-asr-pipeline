@@ -667,11 +667,17 @@ def _check_db_sidecars(target: Path) -> None:
 def restore_artifacts(src_dir: Path, dest_root: Path, skip_verify: bool = False) -> None:
     if not hasattr(tarfile, "data_filter"):
         raise RuntimeError("tarfile data filter required; upgrade to patched Python 3.10.12+ or 3.12+")
-    manifest = validate_release(src_dir, skip_verify)
+    src_dir = src_dir.resolve()
     dest_root = dest_root.resolve()
-    dest_root.mkdir(parents=True, exist_ok=True)
-    _recover_restore(dest_root)
     work = dest_root / ".release-restore"
+    if src_dir.is_relative_to(work):
+        raise RuntimeError("Source conflicts with restore workspace; move release archives before restore")
+    # Roll back the previous batch independently of the next source's validity.
+    # Do not create a destination or a new workspace until validation succeeds.
+    if dest_root.exists():
+        _recover_restore(dest_root)
+    manifest = validate_release(src_dir, skip_verify)
+    dest_root.mkdir(parents=True, exist_ok=True)
     work.mkdir()
     stage = work / "stage"
     stage.mkdir()
