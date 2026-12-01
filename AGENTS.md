@@ -51,18 +51,20 @@ Constraints:
 
 ## Verification Commands
 
+Use `uv sync --locked` to prepare the project environment. Keep `pyproject.toml` and `uv.lock` in sync when changing dependencies. The default Python is 3.12; preserve Python 3.10+ compatibility and the stdlib-only script constraint.
+
 Run after any edit to Python scripts:
 
 ```bash
-python -m py_compile asr_pipeline.py scripts/release_artifacts.py
-python asr_pipeline.py endpoints
-python asr_pipeline.py status
+uv run python -m py_compile asr_pipeline.py scripts/release_artifacts.py
+uv run python asr_pipeline.py endpoints
+uv run python asr_pipeline.py status
 ```
 
-Use `--db <temporary-path>` for status/smoke checks to avoid the user's live DB. Run `python -m unittest discover -s tests -v` for state/output/recovery/release regressions and `node --test tests/test_pi_contract.mjs` (Node 24+) for the offline Pi contract. Tests use stdlib, temporary files and mocked network; Pi uses built-in TypeScript stripping, not a full `tsc` check.
+Use `--db <temporary-path>` for status/smoke checks to avoid the user's live DB. Run `uv run python -m unittest discover -s tests -v` for state/output/recovery/release regressions and `node --test tests/test_pi_contract.mjs` (Node 24+) for the offline Pi contract. Tests use stdlib, temporary files and mocked network; Pi uses built-in TypeScript stripping, not a full `tsc` check.
 
 ## Secrets, Billing & Deployment Guardrails
 
 - Keep `.env`, `data/`, `release_dist/`, and `*.db*` untracked; use placeholders in docs and commit messages instead of real keys, Modal tokens, private URLs, or personal local paths.
 - Skip `asr_pipeline.py endpoints --endpoint modal --check` during routine checks unless explicitly verifying live Modal health, because HTTP requests to `.modal.run` wake the remote GPU container and incur billing.
-- When deploying to Linux servers without direct GitHub access, transfer a `git bundle` with `core.fileMode false`, set `.env` to mode `0600`, and symlink `asr_pipeline.py` onto `PATH` (and `.pi/extensions/qwen-asr.ts` to `~/.pi/agent/extensions/qwen-asr.ts` if using Pi).
+- When deploying to Linux servers without direct GitHub access, transfer a `git bundle` with `core.fileMode false`, set `.env` to mode `0600`, and prepare the uv environment as documented in `README.md` (section “uv 环境维护与服务器部署”). Use an explicit `/usr/bin/python3` override when verifying the Ubuntu distribution's patched Python 3.10.12; `--python 3.10` alone may select another patch release. Link `.pi/extensions/qwen-asr.ts` to `~/.pi/agent/extensions/qwen-asr.ts` if using Pi.

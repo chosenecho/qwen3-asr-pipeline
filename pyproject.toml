@@ -1,0 +1,10 @@
+[project]
+name = "qwen3-asr-pipeline"
+version = "0.1.0"
+description = "Batch audio extraction and transcription for Qwen3-ASR HTTP services"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv]
+package = false
