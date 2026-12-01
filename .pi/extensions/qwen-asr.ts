@@ -2,8 +2,8 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { mkdir, readdir, readFile, stat, writeFile, rename, rm, realpath } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, stat, writeFile, rename, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -261,6 +261,9 @@ async function resolveMode(filePath: string, opts: BatchOptions): Promise<"sync"
 	if (opts.mode === "sync" || opts.mode === "async") {
 		return opts.mode;
 	}
+	if (isModalUrl(opts.baseUrl) || Boolean(opts.modalKey || opts.modalSecret)) {
+		return "sync";
+	}
 	const duration = await probeDurationSec(filePath);
 	if (duration !== null) {
 		return duration > opts.asyncDurationSec ? "async" : "sync";
@@ -466,6 +469,9 @@ async function transcribeAsync(
 	});
 	if (!createRes.ok) {
 		const body = await createRes.text().catch(() => "");
+		if (createRes.status === 503 && body.includes("ASYNC_TASKS_DISABLED")) {
+			return await transcribeSync(filePath, opts, signal);
+		}
 		throw new Error(`POST /v1/asr/tasks failed (${createRes.status}): ${body.slice(0, 300)}`);
 	}
 
@@ -508,25 +514,7 @@ async function transcribeAsync(
 		}
 
 		const parsed = parseAsrJson(taskJson);
-
-		// 3. Prefer server-exported SRT (exact server formatting), fallback to local SRT from JSON
-		let srt = "";
-		try {
-			const subRes = await fetch(
-				`${base}/v1/asr/tasks/${encodeURIComponent(String(taskId))}/subtitle?format=srt`,
-				{ headers, signal },
-			);
-			if (subRes.ok) {
-				const text = (await subRes.text()).trim();
-				if (text) srt = `${text}\n`;
-			}
-		} catch (error) {
-			if (signal?.aborted || isCancellation(error)) throw error;
-			// Ordinary subtitle failures use the local fallback below.
-		}
-		if (!srt) {
-			srt = segmentsToSrt(parsed.segments, parsed.text);
-		}
+		const srt = segmentsToSrt(parsed.segments, parsed.text);
 
 		return {
 			txt: parsed.text ? `${parsed.text}\n` : "",
@@ -571,17 +559,6 @@ interface OutputPaths {
 	txt: string;
 	srt: string;
 	json: string;
-	marker: string;
-}
-
-interface CompletionIdentity {
-	input_path: string;
-	source_fingerprint: string;
-	request_fingerprint: string;
-}
-
-function sha256(bytes: string | Uint8Array): string {
-	return createHash("sha256").update(bytes).digest("hex");
 }
 
 function buildOutputPaths(filePath: string, targetDir: string): OutputPaths {
@@ -590,80 +567,44 @@ function buildOutputPaths(filePath: string, targetDir: string): OutputPaths {
 		txt: path.join(targetDir, `${stem}.txt`),
 		srt: path.join(targetDir, `${stem}.srt`),
 		json: path.join(targetDir, `${stem}.json`),
-		marker: path.join(targetDir, `.${stem}.complete.json`),
-	};
-}
-
-async function completionIdentity(filePath: string, opts: BatchOptions): Promise<CompletionIdentity> {
-	const inputPath = await realpath(filePath);
-	const info = await stat(inputPath, { bigint: true });
-	const endpoint = new URL(opts.baseUrl);
-	endpoint.hash = "";
-	return {
-		input_path: inputPath,
-		source_fingerprint: `pi-source-v1:${sha256(JSON.stringify([inputPath, String(info.size), String(info.mtimeNs)]))}`,
-		request_fingerprint: `pi-request-v1:${sha256(JSON.stringify({
-			baseUrl: trimTrailingSlash(endpoint.href), language: opts.language ?? null,
-			includeWords: opts.includeWords, contract: 1,
-		}))}`,
 	};
 }
 
 async function pathExists(filePath: string): Promise<boolean> {
-	try { await stat(filePath); return true; } catch (error: any) {
+	try {
+		await stat(filePath);
+		return true;
+	} catch (error: any) {
 		if (error?.code === "ENOENT") return false;
 		throw error;
 	}
 }
 
-async function hasValidCompletion(paths: OutputPaths, identity: CompletionIdentity, saveJson: boolean): Promise<boolean> {
-	try {
-		const marker = JSON.parse(await readFile(paths.marker, "utf8"));
-		if (marker.schema_version !== 1 || marker.producer !== "pi" ||
-			marker.input_path !== identity.input_path ||
-			marker.source_fingerprint !== identity.source_fingerprint ||
-			marker.request_fingerprint !== identity.request_fingerprint ||
-			!marker.files || typeof marker.files !== "object" || Array.isArray(marker.files)) return false;
-		if (!marker.files.txt || !marker.files.srt || (saveJson && !marker.files.json)) return false;
-		for (const [key, entry] of Object.entries(marker.files) as [string, any][]) {
-			if (!["txt", "srt", "json"].includes(key)) return false;
-			const target = paths[key as "txt" | "srt" | "json"];
-			if (!entry || entry.name !== path.basename(target)) return false;
-			const bytes = await readFile(target);
-			if (entry.size !== bytes.length || entry.sha256 !== sha256(bytes)) return false;
-		}
-		return true;
-	} catch { return false; }
+async function outputsExist(paths: OutputPaths, saveJson: boolean): Promise<boolean> {
+	return (await pathExists(paths.txt))
+		&& (await pathExists(paths.srt))
+		&& (!saveJson || (await pathExists(paths.json)));
 }
 
-async function commitTranscript(
-	paths: OutputPaths, identity: CompletionIdentity,
-	result: { txt: string; srt: string; raw: unknown }, saveJson: boolean,
+async function writeTranscript(
+	paths: OutputPaths,
+	result: { txt: string; srt: string; raw: unknown },
+	saveJson: boolean,
 ): Promise<void> {
-	const contents: Record<string, string> = { txt: result.txt, srt: result.srt };
-	if (saveJson) contents.json = JSON.stringify(result.raw, null, 2);
-	const files: Record<string, { name: string; size: number; sha256: string }> = {};
+	const contents: [string, string][] = [
+		[paths.txt, result.txt],
+		[paths.srt, result.srt],
+	];
+	if (saveJson) contents.push([paths.json, JSON.stringify(result.raw, null, 2)]);
 	const staged: { temp: string; target: string }[] = [];
 	const suffix = `.tmp-${randomUUID()}`;
 	try {
-		for (const [key, text] of Object.entries(contents)) {
-			const target = paths[key as "txt" | "srt" | "json"];
+		for (const [target, text] of contents) {
 			const temp = `${target}${suffix}`;
 			staged.push({ temp, target });
-			const bytes = Buffer.from(text, "utf8");
-			await writeFile(temp, bytes, { flag: "wx" });
-			const digest = sha256(bytes);
-			const written = await readFile(temp);
-			if (written.length !== bytes.length || sha256(written) !== digest) throw new Error(`Staged output verification failed: ${target}`);
-			files[key] = { name: path.basename(target), size: bytes.length, sha256: digest };
+			await writeFile(temp, text, "utf8");
 		}
-		const markerTemp = `${paths.marker}${suffix}`;
-		staged.push({ temp: markerTemp, target: paths.marker });
-		await writeFile(markerTemp, JSON.stringify({ schema_version: 1, producer: "pi", ...identity, files }, null, 2), { flag: "wx" });
-		// Invalidate the previous generation before replacing any output. The marker commits last.
-		await rm(paths.marker, { force: true });
 		for (const item of staged) await rename(item.temp, item.target);
-		if (!await hasValidCompletion(paths, identity, saveJson)) throw new Error("Committed output verification failed");
 	} finally {
 		await Promise.all(staged.map(({ temp }) => rm(temp, { force: true }).catch(() => {})));
 	}
@@ -729,13 +670,9 @@ async function runBatch(
 
 			try {
 				if (conflicts.has(idx)) throw new Error(`输出目标冲突: ${relPath}; 请分开输出目录或重命名输入`);
-				const identity = await completionIdentity(filePath, opts);
-				if (!opts.overwrite && await hasValidCompletion(paths, identity, opts.saveJson)) {
+				if (!opts.overwrite && await outputsExist(paths, opts.saveJson)) {
 					outcomes[idx] = { input: filePath, status: "skipped", txtPath, srtPath, jsonPath: opts.saveJson ? jsonPath : undefined };
 				} else {
-					if (!opts.overwrite && (await Promise.all(Object.values(paths).map(pathExists))).some(Boolean)) {
-						throw new Error("已有产物缺少有效完成标记，或输入/请求/摘要已变化；请使用 --overwrite 重建");
-					}
 					await mkdir(path.dirname(txtPath), { recursive: true });
 					const chosenMode = await resolveMode(filePath, opts);
 					onProgress?.(`[${finished}/${files.length}] 正在转写 (${chosenMode}): ${relPath}`);
@@ -747,11 +684,8 @@ async function runBatch(
 							: await transcribeSync(filePath, opts, signal);
 
 					taskId = result.taskId;
-					const after = await completionIdentity(filePath, opts);
-					if (after.source_fingerprint !== identity.source_fingerprint) throw new Error("输入在转写过程中发生变化；远端任务保留");
-					// The final cancellation checkpoint: once commit starts, finish its protocol.
 					throwIfAborted(signal);
-					await commitTranscript(paths, identity, result, opts.saveJson);
+					await writeTranscript(paths, result, opts.saveJson);
 					let cleanupWarning: string | undefined;
 					if (result.taskId && !opts.keepRemoteTask) {
 						try {

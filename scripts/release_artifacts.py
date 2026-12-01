@@ -368,27 +368,19 @@ def package_artifacts(out_dir: Path, groups: list[str], include_json: bool = Tru
                       include_db: bool = True, sanitize_db: bool | None = None,
                       compresslevel: int = 6, max_part_raw_mb: int = DEFAULT_MAX_PART_RAW_MB,
                       db_profile: str | None = None) -> dict:
-    """Build a complete sibling batch before replacing the current delivery directory."""
+    """Build a complete staging batch before writing the delivery directory."""
     out_dir = out_dir.resolve()
     out_dir.parent.mkdir(parents=True, exist_ok=True)
-    previous = out_dir.with_name(out_dir.name + ".previous")
-    if not out_dir.exists() and previous.exists():
-        previous.replace(out_dir)  # Recover a crash between the two directory renames.
     with tempfile.TemporaryDirectory(prefix=out_dir.name + ".staging-", dir=out_dir.parent) as td:
         stage = Path(td) / "batch"
-        manifest = _package_batch(stage, groups, include_json, include_db, sanitize_db,
-                                  compresslevel, max_part_raw_mb, db_profile)
+        manifest = _package_batch(
+            stage, groups, include_json, include_db, sanitize_db,
+            compresslevel, max_part_raw_mb, db_profile,
+        )
         validate_release(stage)
-        if previous.exists():
-            shutil.rmtree(previous)
         if out_dir.exists():
-            out_dir.replace(previous)
-        try:
-            stage.replace(out_dir)
-        except BaseException:
-            if previous.exists() and not out_dir.exists():
-                previous.replace(out_dir)
-            raise
+            shutil.rmtree(out_dir)
+        stage.replace(out_dir)
     return manifest
 
 
@@ -617,46 +609,6 @@ def _safe_target(root: Path, name: str) -> Path:
     return target
 
 
-def _write_journal(path: Path, journal: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as stream:
-        json.dump(journal, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(tmp, path)
-
-
-def _recover_restore(root: Path) -> None:
-    work = root / ".release-restore"
-    log = work / "journal.json"
-    if work.is_symlink() or log.is_symlink():
-        raise RuntimeError("Restore workspace/journal must not be a symlink")
-    if not log.exists():
-        if work.exists():
-            # A crash before the first journal write cannot have replaced targets.
-            shutil.rmtree(work)
-        return
-    journal = json.loads(log.read_text(encoding="utf-8"))
-    if journal["state"] != "complete":
-        recovery = []
-        for entry in reversed(journal["entries"]):
-            target = _safe_target(root, entry["path"])
-            backup = _safe_target(work / "backup", entry["path"])
-            _check_db_sidecars(target)
-            if entry["existed"] and not backup.is_file():
-                raise RuntimeError(f"Restore backup missing; journal retained: {entry['path']}")
-            recovery.append((entry, target, backup))
-        for entry, target, backup in recovery:
-            if entry["existed"]:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                # Keep backup intact until the entire rollback succeeds (idempotent recovery).
-                shutil.copy2(backup, target)
-            elif target.exists():
-                target.unlink()
-        print("Recovered interrupted restore by rolling back target files")
-    shutil.rmtree(work)
-
-
 def _check_db_sidecars(target: Path) -> None:
     if target.suffix.lower() == ".db" and any(
         Path(str(target) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")
@@ -666,69 +618,38 @@ def _check_db_sidecars(target: Path) -> None:
 
 def restore_artifacts(src_dir: Path, dest_root: Path, skip_verify: bool = False) -> None:
     if not hasattr(tarfile, "data_filter"):
-        raise RuntimeError("tarfile data filter required; upgrade to patched Python 3.10.12+ or 3.12+")
+        raise RuntimeError("tarfile data filter required; upgrade to Python >= 3.12")
     src_dir = src_dir.resolve()
     dest_root = dest_root.resolve()
-    work = dest_root / ".release-restore"
-    if src_dir.is_relative_to(work):
-        raise RuntimeError("Source conflicts with restore workspace; move release archives before restore")
-    # Roll back the previous batch independently of the next source's validity.
-    # Do not create a destination or a new workspace until validation succeeds.
-    if dest_root.exists():
-        _recover_restore(dest_root)
     manifest = validate_release(src_dir, skip_verify)
     dest_root.mkdir(parents=True, exist_ok=True)
-    work.mkdir()
-    stage = work / "stage"
-    stage.mkdir()
-    log = work / "journal.json"
-    journal = {"state": "staging", "entries": []}
-    _write_journal(log, journal)
-    try:
-        seen = set()
-        seen_keys = set()
+    with tempfile.TemporaryDirectory(prefix="release-restore-", dir=dest_root) as td:
+        stage = Path(td)
+        seen_keys: set[str] = set()
+        extracted: list[str] = []
         for asset in manifest["assets"]:
             with tarfile.open(src_dir / asset["name"], "r:gz") as tf:
                 for member in tf.getmembers():
                     target = _safe_target(stage, member.name)
                     _safe_target(dest_root, member.name)
-                    relative = target.relative_to(stage)
-                    if relative.parts and relative.parts[0].casefold() == ".release-restore":
-                        raise RuntimeError("Archive conflicts with restore journal")
                     if not (member.isfile() or member.isdir()):
                         raise RuntimeError(f"Archive links/special files rejected: {member.name}")
                     if member.isfile():
-                        rel = relative.as_posix()
+                        rel = target.relative_to(stage).as_posix()
                         if rel.casefold() in seen_keys:
                             raise RuntimeError(f"Duplicate archive destination: {rel}")
                         seen_keys.add(rel.casefold())
-                        seen.add(rel)
+                        extracted.append(rel)
                 tf.extractall(path=stage, filter="data")
-        for rel in seen:
+        for rel in extracted:
             target = _safe_target(dest_root, rel)
             if target.exists() and not target.is_file():
                 raise RuntimeError(f"Destination is not a regular file: {rel}")
             _check_db_sidecars(target)
-        journal["state"] = "committing"
-        _write_journal(log, journal)
-        for rel in sorted(seen):
+        for rel in sorted(extracted):
             target = _safe_target(dest_root, rel)
-            existed = target.exists()
-            if existed:
-                backup = _safe_target(work / "backup", rel)
-                backup.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup)
-            journal["entries"].append({"path": rel, "existed": existed})
-            _write_journal(log, journal)  # Write intent before replacing, including new files.
             target.parent.mkdir(parents=True, exist_ok=True)
             os.replace(stage / rel, target)
-        journal["state"] = "complete"
-        _write_journal(log, journal)
-    except BaseException:
-        _recover_restore(dest_root)
-        raise
-    else:
-        shutil.rmtree(work)
 
 
 def main() -> int:
