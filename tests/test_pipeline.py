@@ -55,6 +55,52 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(paths["json"].name, "clip.part1.json")
         self.assertNotIn("marker", paths)
 
+    def test_dotted_titles_preserve_video_id_and_multi_part_uniqueness(self) -> None:
+        p1 = "2021-05-24 - 【主义主义】致分哲小将2.0——为什么分析哲学 [BV19h411Y7bv_p1].mp4"
+        p2 = "2021-05-24 - 【主义主义】致分哲小将2.0——为什么分析哲学 [BV19h411Y7bv_p2].mp4"
+        out1 = p.build_output_paths(self.root / "out", "bili_23191782", p1, save_json=True, video_id="BV19h411Y7bv_p1")
+        out2 = p.build_output_paths(self.root / "out", "bili_23191782", p2, save_json=True, video_id="BV19h411Y7bv_p2")
+        self.assertEqual(
+            out1["txt"].name,
+            "2021-05-24 - 【主义主义】致分哲小将2.0——为什么分析哲学 [BV19h411Y7bv_p1].txt",
+        )
+        self.assertEqual(
+            out2["txt"].name,
+            "2021-05-24 - 【主义主义】致分哲小将2.0——为什么分析哲学 [BV19h411Y7bv_p2].txt",
+        )
+        self.assertNotEqual(out1["txt"], out2["txt"])
+
+        # Already-stripped dotted stem must NOT be truncated at the dot either.
+        no_ext = "2024-09-30 - 【实事求是】植青俱乐部账目公示（23.7-24.8） [BV19NxhecEFZ]"
+        out_no_ext = p.build_output_paths(self.root / "out", "bili_23191782", no_ext, save_json=True)
+        self.assertEqual(out_no_ext["txt"].name, f"{no_ext}.txt")
+        self.assertEqual(out_no_ext["srt"].name, f"{no_ext}.srt")
+        self.assertEqual(out_no_ext["json"].name, f"{no_ext}.json")
+
+        # Audio output path also strips only known media extensions.
+        audio_out = p.build_audio_output_path(self.root / "audio", no_ext, ".mp3", video_id="BV19NxhecEFZ")
+        self.assertEqual(audio_out.name, f"{no_ext}.mp3")
+
+        # Shared recorded transcript paths trigger conflict detection and block overwrite.
+        db = p.StateDB(self.root / "collision.db")
+        try:
+            db.upsert_videos(
+                "bili_23191782",
+                [
+                    ("BV19h411Y7bv_p1", "p1", str(self.root / p1), p1, 5, 1),
+                    ("BV19h411Y7bv_p2", "p2", str(self.root / p2), p2, 5, 1),
+                ],
+            )
+            rows = db.get_all_group_items("bili_23191782")
+            self.assertEqual(p.transcript_output_conflicts(rows, self.root / "out", save_json=True), set())
+            shared = self.root / "out" / "bili_23191782" / "2021-05-24 - 【主义主义】致分哲小将2.txt"
+            for row in rows:
+                db.mark_asr_done(int(row["id"]), txt_path=shared, srt_path=shared.with_suffix(".srt"))
+            conflicts = p.transcript_output_conflicts(db.get_all_group_items("bili_23191782"), self.root / "out")
+            self.assertEqual(conflicts, {int(r["id"]) for r in rows})
+        finally:
+            db.close()
+
     def _run_cli(self, http_fn, *extra: str) -> int:
         args = p.build_parser().parse_args(
             [

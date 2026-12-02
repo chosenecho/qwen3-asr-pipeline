@@ -561,8 +561,17 @@ interface OutputPaths {
 	json: string;
 }
 
+function stripKnownMediaExtension(fileName: string): string {
+	const ext = path.extname(fileName);
+	if (ext && AUDIO_EXTENSIONS.has(ext.toLowerCase())) {
+		return fileName.slice(0, -ext.length);
+	}
+	return fileName;
+}
+
 function buildOutputPaths(filePath: string, targetDir: string): OutputPaths {
-	const stem = path.basename(filePath, path.extname(filePath));
+	const baseName = path.basename(filePath);
+	const stem = stripKnownMediaExtension(baseName);
 	return {
 		txt: path.join(targetDir, `${stem}.txt`),
 		srt: path.join(targetDir, `${stem}.srt`),

@@ -137,3 +137,23 @@ test('target collisions and pre-aborted signals fail before HTTP', async () => s
   controller.abort();
   await assert.rejects(extension.runBatch(opts(path.join(dir, 'clip.wav')), dir, undefined, controller.signal), /abort|中断/i);
 }));
+
+test('buildOutputPaths strips only known media extensions and preserves dotted titles', () => {
+  const dir = path.join(os.tmpdir(), 'pi-asr-dots');
+  const p1 = extension.buildOutputPaths(
+    path.join(dir, '2021-05-24 - 【主义主义】致分哲小将2.0——标题 [BV19h411Y7bv_p1].mp3'),
+    dir,
+  );
+  assert.equal(
+    path.basename(p1.txt),
+    '2021-05-24 - 【主义主义】致分哲小将2.0——标题 [BV19h411Y7bv_p1].txt',
+  );
+  const noExt = extension.buildOutputPaths(
+    path.join(dir, '2021-05-24 - 【主义主义】致分哲小将2.0——标题 [BV19h411Y7bv_p1]'),
+    dir,
+  );
+  assert.equal(
+    path.basename(noExt.txt),
+    '2021-05-24 - 【主义主义】致分哲小将2.0——标题 [BV19h411Y7bv_p1].txt',
+  );
+});

@@ -66,6 +66,8 @@ def load_dotenv(env_path: Path | None = None) -> None:
         pass
 
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".flv", ".avi", ".m4v", ".ts"}
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".opus", ".wav", ".aac", ".flac", ".ogg", ".wma"}
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | AUDIO_EXTENSIONS
 DONE_ASR_STATUSES = {"completed", "succeeded", "success", "done", "finished"}
 FAIL_ASR_STATUSES = {"failed", "error", "cancelled", "canceled"}
 
@@ -194,15 +196,58 @@ def normalize_base_url(url: str) -> str:
     return urllib.parse.urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query, ""))
 
 
-def build_output_paths(root: Path, group: str, relative_path: str, save_json: bool = False) -> dict[str, Path]:
+def strip_media_suffix(path: Path) -> str:
+    """Strip one known media extension while preserving dots inside titles (e.g. '2.0', '2021.1.21')."""
+    name = path.name
+    suffix = path.suffix.lower()
+    if suffix and suffix in MEDIA_EXTENSIONS:
+        return name[: -len(suffix)]
+    return name
+
+
+def _assert_video_id_preserved(source_name: str, stem: str, video_id: str | None = None) -> None:
+    expected_id = video_id
+    if not expected_id:
+        match = BV_PATTERN.search(source_name)
+        expected_id = match.group(1) if match else None
+    if expected_id:
+        marker = f"[{expected_id}]"
+        if marker in source_name and marker not in stem:
+            raise ValueError(f"Output stem lost video_id marker {marker}: {stem!r}")
+
+
+def build_audio_output_path(
+    audio_root: Path,
+    relative_path: str,
+    preset_ext: str,
+    *,
+    video_id: str | None = None,
+) -> Path:
+    relative = Path(relative_path)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Audio output paths must stay inside the configured root")
+    stem = strip_media_suffix(relative)
+    _assert_video_id_preserved(relative.name, stem, video_id=video_id)
+    return audio_root / relative.parent / f"{stem}{preset_ext}"
+
+
+def build_output_paths(
+    root: Path,
+    group: str,
+    relative_path: str,
+    save_json: bool = False,
+    *,
+    video_id: str | None = None,
+) -> dict[str, Path]:
     relative = Path(relative_path)
     if relative.is_absolute() or ".." in relative.parts or Path(group).is_absolute() or ".." in Path(group).parts:
         raise ValueError("Output paths must stay inside the configured root")
-    stem = relative.stem
+    stem = strip_media_suffix(relative)
+    _assert_video_id_preserved(relative.name, stem, video_id=video_id)
     folder = root / group / relative.parent
-    result = {"txt": folder / (stem + ".txt"), "srt": folder / (stem + ".srt")}
+    result = {"txt": folder / f"{stem}.txt", "srt": folder / f"{stem}.srt"}
     if save_json:
-        result["json"] = folder / (stem + ".json")
+        result["json"] = folder / f"{stem}.json"
     return result
 
 
@@ -250,7 +295,11 @@ def transcript_output_conflicts(rows: list[sqlite3.Row], root: Path, save_json: 
     targets: dict[int, list[Path]] = {}
     for row in rows:
         paths = build_output_paths(
-            root, row["source_group"], row["video_rel_path"], save_json or bool(row["json_path"])
+            root,
+            row["source_group"],
+            row["video_rel_path"],
+            save_json or bool(row["json_path"]),
+            video_id=row["video_id"],
         )
         owned = list(paths.values())
         for field in ("txt_path", "srt_path", "json_path"):
@@ -968,7 +1017,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         for vf in video_files:
             st = vf.stat()
             rel = vf.relative_to(base_dir).as_posix()
-            records.append((extract_video_id(vf.stem), vf.stem, str(vf), rel, st.st_size, st.st_mtime))
+            stem = strip_media_suffix(vf)
+            records.append((extract_video_id(stem), stem, str(vf), rel, st.st_size, st.st_mtime))
 
         db.upsert_videos(source_group, records)
         reset_cnt = db.reset_stale_running_audio(source_group)
@@ -1000,7 +1050,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
         targets: dict[str, list[int]] = {}
         for item in all_rows:
-            target = (audio_root / Path(item["video_rel_path"])).with_suffix(preset.ext)
+            target = build_audio_output_path(audio_root, item["video_rel_path"], preset.ext, video_id=item["video_id"])
             targets.setdefault(os.path.normcase(str(target)), []).append(int(item["id"]))
         conflicts = {i for ids in targets.values() if len(ids) > 1 for i in ids}
         for item_id in conflicts:
@@ -1049,8 +1099,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 return
             item_id = int(row["id"])
             video_path = Path(row["video_path"])
-            rel_path = Path(row["video_rel_path"])
-            target_path = (audio_root / rel_path).with_suffix(preset.ext)
+            target_path = build_audio_output_path(audio_root, row["video_rel_path"], preset.ext, video_id=row["video_id"])
 
             if not args.overwrite and row["audio_status"] == "done" and target_path.exists() and target_path.stat().st_size > 0:
                 with counter_lock:
@@ -1815,7 +1864,9 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                 if row["asr_status"] == "failed" and args.no_retry_failed and not args.overwrite:
                     continue
                 fingerprint = request_fingerprint(row, audio, ep, args)
-                paths = build_output_paths(root, row["source_group"], row["video_rel_path"], args.save_json)
+                paths = build_output_paths(
+                    root, row["source_group"], row["video_rel_path"], args.save_json, video_id=row["video_id"]
+                )
                 committed_paths = paths if (not args.overwrite and transcripts_exist(paths, args.save_json)) else None
                 decision = decide_transcription(
                     row, fingerprint, ep.base_url, overwrite=args.overwrite,
@@ -1869,7 +1920,11 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
                     db.mark_asr_started(item_id, mode="sync", server_url=ep.base_url,
                                         fingerprint=fingerprint, message="transcribing")
                     text, subtitle, payload = client.sync(audio)
-                paths = build_output_paths(root, row["source_group"], row["video_rel_path"], args.save_json)
+                paths = build_output_paths(
+                    root, row["source_group"], row["video_rel_path"], args.save_json, video_id=row["video_id"]
+                )
+                if item_id in transcript_output_conflicts(db.all_items(), root, args.save_json):
+                    raise ValueError("Output path collision: multiple inputs own the same transcript")
                 db.set_asr_phase(item_id, "writing")
                 write_transcript(paths, text, subtitle, payload)
                 db.mark_asr_done(item_id, txt_path=paths["txt"], srt_path=paths["srt"], json_path=paths.get("json"))
@@ -1965,7 +2020,13 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
                 if row["txt_path"] and row["srt_path"]:
                     txt, srt = Path(row["txt_path"]), Path(row["srt_path"])
                 else:
-                    default_paths = build_output_paths(Path(args.output_dir).resolve(), row["source_group"], row["video_rel_path"], False)
+                    default_paths = build_output_paths(
+                        Path(args.output_dir).resolve(),
+                        row["source_group"],
+                        row["video_rel_path"],
+                        False,
+                        video_id=row["video_id"],
+                    )
                     txt, srt = default_paths["txt"], default_paths["srt"]
                 paths = {"txt": txt, "srt": srt}
                 if row["json_path"]:
