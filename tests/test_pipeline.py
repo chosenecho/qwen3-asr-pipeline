@@ -25,7 +25,7 @@ class PipelineTests(unittest.TestCase):
                 "group",
                 [("clip.part1", "clip.part1", str(self.root / "clip.part1.mp4"), "clip.part1.mp4", 5, 1)],
             )
-            self.item_id = int(db.get_all_group_items("group")[0]["id"])
+            self.item_id = int(db.all_items("group")[0]["id"])
             db.mark_audio_done(
                 self.item_id,
                 preset="asr-mp3",
@@ -91,13 +91,12 @@ class PipelineTests(unittest.TestCase):
                     ("BV19h411Y7bv_p2", "p2", str(self.root / p2), p2, 5, 1),
                 ],
             )
-            rows = db.get_all_group_items("bili_23191782")
-            self.assertEqual(p.transcript_output_conflicts(rows, self.root / "out", save_json=True), set())
-            shared = self.root / "out" / "bili_23191782" / "2021-05-24 - 【主义主义】致分哲小将2.txt"
-            for row in rows:
-                db.mark_asr_done(int(row["id"]), txt_path=shared, srt_path=shared.with_suffix(".srt"))
-            conflicts = p.transcript_output_conflicts(db.get_all_group_items("bili_23191782"), self.root / "out")
-            self.assertEqual(conflicts, {int(r["id"]) for r in rows})
+            rows = db.all_items("bili_23191782")
+            self.assertEqual(len({r["slot"] for r in rows}), 2)
+            shared = str(self.root / "out/shared.txt")
+            db.update(rows[0]["id"], txt_path=shared)
+            with self.assertRaises(p.sqlite3.IntegrityError):
+                db.update(rows[1]["id"], txt_path=shared)
         finally:
             db.close()
 

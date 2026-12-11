@@ -1,6 +1,5 @@
 """Secondary workloads, invoked via run.py --sizes --extra."""
 import contextlib
-import json
 import sqlite3
 import subprocess
 import sys
@@ -10,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 
-def extras(p, file, args, run, seed, measure, counts, url):
+def extras(p, file, args, run, seed, measure, counts, url, state_sizes):
     def cold():
         subprocess.run([sys.executable, str(file), "--help"], check=True, stdout=subprocess.DEVNULL)
     measure("cold", cold)
@@ -73,7 +72,7 @@ def extras(p, file, args, run, seed, measure, counts, url):
                     assert counts["ffmpeg"] == int(a.overwrite)
                     assert (root/"audio/g/clip.mp3").stat().st_size > 0
                 measure("extract" if a.overwrite else "repeat", lambda: run(a), verify=verify_media)
-    for n in (1000, 10000, 100000):
+    for n in state_sizes:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             seed(root, n, 10)

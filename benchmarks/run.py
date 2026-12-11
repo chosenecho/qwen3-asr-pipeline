@@ -4,6 +4,7 @@ import ast
 import contextlib
 import importlib.util
 import io
+import hashlib
 import json
 import os
 import platform
@@ -17,7 +18,6 @@ import tokenize
 import tracemalloc
 from collections import Counter
 from pathlib import Path
-from unittest.mock import patch
 
 cli = argparse.ArgumentParser()
 cli.add_argument("version", choices=["before", "after"])
@@ -26,6 +26,8 @@ cli.add_argument("--workers", type=int, nargs="+", default=[1, 8])
 cli.add_argument("--rounds", type=int, default=5)
 cli.add_argument("--budget", type=float, default=15)
 cli.add_argument("--extra", action="store_true")
+cli.add_argument("--state-sizes", nargs="*", type=int, default=[1000, 10000, 100000])
+cli.add_argument("--focus", action="store_true", help="reconcile one group of a thousand")
 cli.add_argument("--log", type=Path)
 opt = cli.parse_args()
 old = opt.version == "before"
@@ -201,6 +203,10 @@ def batch(root, n, workers):
                     fp = p.request_fingerprint(row, Path(row["audio_path"]), ep, a)
                     c.execute("UPDATE media_items SET asr_status='done',txt_path=?,srt_path=?,asr_fingerprint=? WHERE id=?",
                               (str(txt), str(srt), fp, row["id"]))
+            if not old:
+                digests = json.dumps({k: hashlib.sha256(v.read_bytes()).hexdigest() for k,v in {"txt": txt, "srt": srt}.items()})
+                with c:
+                    c.execute("UPDATE media_items SET digests=? WHERE id<=?", (digests,n))
         measure("skip/"+tag, lambda: run(a), lambda: reset(0), lambda: verify(0))
         measure("increment/"+tag, lambda: run(a), lambda: reset(extra), lambda: verify(extra))
 
@@ -219,8 +225,21 @@ with tempfile.TemporaryDirectory() as tmp:
         for workers in opt.workers:
             with tempfile.TemporaryDirectory() as folder:
                 batch(Path(folder).resolve(), n, workers)
+    if opt.focus:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            seed(root, 1000, 1000)
+            (root/"a.mp3").unlink()
+            command = args(root, "reconcile", "--apply", "--group", 0, "--output-dir", root/"out")
+            with contextlib.closing(sqlite3.connect(root/"db")) as c:
+                def setup():
+                    with c:
+                        c.execute("UPDATE media_items SET audio_status='done' WHERE id=1")
+                def verify():
+                    assert c.execute("SELECT id FROM media_items WHERE audio_status='pending'").fetchall() == [(1,)]
+                measure("repair-one/1000", lambda: run(command), setup, verify)
     if opt.extra:
         from workloads import extras
-        extras(p, file, args, run, seed, measure, counts, URL)
+        extras(p, file, args, run, seed, measure, counts, URL, opt.state_sizes)
 
 

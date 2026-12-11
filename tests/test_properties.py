@@ -1,7 +1,7 @@
 """Properties exercise the real SQLite database and CLI with an offline transport."""
 import contextlib
+import concurrent.futures
 import io
-import json
 import os
 import sqlite3
 import tempfile
@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from hypothesis import given, settings, strategies as st
+from hypothesis import example, given, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
 import asr_pipeline as p
@@ -77,6 +77,98 @@ def fixture():
 
 
 class Properties(unittest.TestCase):
+    @given(st.sampled_from([{}, [], {"data": {}}, {"text": 5}, {"success": False, "text": "x"},
+                            {"segments": "bad"}, {"words": []}]))
+    def test_missing_result(self, payload):
+        with self.assertRaises(p.AsrProtocolError):
+            p._extract_segments_and_text(payload)
+
+    @small
+    @given(st.booleans(), st.integers(0, 2))
+    def test_overwrite_restart(self, save, prefetch):
+        with fixture() as f:
+            flags = ["--save-json"] if save else []
+            self.assertEqual(f.run("--mode", "sync", *flags), 0)
+            f.fail = "GET"
+            self.assertNotEqual(f.run("--overwrite", "--prefetch", str(prefetch), *flags), 0)
+            f.calls.clear()
+            f.fail = ""
+            self.assertEqual(f.run(*flags), 0)
+            self.assertEqual(f.calls, [("GET", "known"), ("DELETE", "known")])
+
+    @small
+    @given(st.booleans(), st.sampled_from(["txt", "srt", "json"]))
+    def test_partial_write_resume(self, sync, ext):
+        with fixture() as f:
+            mode = "sync" if sync else "async"
+            flags = ["--mode", mode, "--save-json"]
+            replace = os.replace
+            def fail(src, dest):
+                if dest.suffix == "."+ext:
+                    raise OSError("power cut")
+                replace(src, dest)
+            with patch.object(os, "replace", fail):
+                self.assertNotEqual(f.run(*flags), 0)
+            self.assertNotEqual(f.row()["asr_status"], "done")
+            f.calls.clear()
+            self.assertEqual(f.run(*flags), 0)
+            self.assertEqual(f.calls[0][0], "POST" if sync else "GET")
+            self.assertEqual(f.row()["asr_status"], "done")
+
+    @small
+    @given(st.booleans(), st.booleans(), st.booleans())
+    @example(False, False, True)
+    def test_local_commit(self, reconcile, corrupt, sync):
+        with fixture() as f:
+            mode = "sync" if sync else "async"
+            with patch.object(p, "finish", side_effect=sqlite3.OperationalError("busy")):
+                self.assertNotEqual(f.run("--mode", mode), 0)
+            self.assertEqual(f.row()["asr_task_id"], None if sync else "known")
+            if corrupt:
+                f.txt.write_text("stale")
+            f.calls.clear()
+            if reconcile:
+                self.assertEqual(f.run(command="reconcile"), 0)
+                self.assertNotEqual(f.row()["asr_status"], "done")
+                self.assertEqual(f.run("--apply", command="reconcile"), 0)
+            self.assertEqual(f.run("--mode", mode), 0)
+            self.assertEqual(f.row()["asr_status"], "done")
+            expected = [("POST", "transcribe")] if sync else [("GET", "known"), ("DELETE", "known")]
+            self.assertEqual(f.calls, expected if corrupt else [])
+
+    @small
+    @given(st.sampled_from(["audio", "asr"]), st.booleans())
+    def test_reset_and_changed_source(self, stage, changed):
+        with fixture() as f:
+            self.assertEqual(f.run(), 0)
+            if changed:
+                with contextlib.closing(p.StateDB(f.db)) as db:
+                    db.upsert_videos("g", [("a", "a", str(f.root/"a.mp4"), "a.mp4", 7, 11)])
+            else:
+                self.assertEqual(f.run("--stage", stage, "--status", "done", command="reset"), 0)
+            r = f.row()
+            self.assertEqual(r["audio_status"], "pending" if changed or stage == "audio" else "done")
+            self.assertEqual(r["asr_status"], "pending")
+            self.assertIsNone(r["digests"])
+
+    @small
+    @given(st.sampled_from([".mkv", ".mp4", ".MP4"]))
+    def test_concurrent_registration(self, suffix):
+        with fixture() as f:
+            def register(i):
+                with contextlib.closing(p.StateDB(f.db)) as db:
+                    try:
+                        db.upsert_videos("g", [(str(i), "b", str(f.root/f"{i}.mp4"),
+                                                "b"+(suffix if i else ".mp4"), 1, 1)])
+                    except sqlite3.IntegrityError:
+                        return False
+                    return True
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                self.assertEqual(sum(pool.map(register, [0, 1])), 1)
+            with p.stage_lock(f.db, "transcribe"), self.assertRaises(RuntimeError):
+                f.run("--overwrite")
+            self.assertFalse(f.calls)
+
     @given(names, st.sampled_from([".mp4", ".MKV", ".mp3", ""]), st.integers(1, 100))
     def test_stem(self, title, suffix, i):
         stem = f"v{title}.2.0 [BVabcdef_p{i}]"
@@ -101,6 +193,7 @@ class Properties(unittest.TestCase):
 
     @small
     @given(st.integers(0, 2), st.sampled_from(["modal", "header", "disabled"]))
+    @example(1, "disabled")
     def test_route(self, prefetch, mode):
         with fixture() as f:
             flags = {"modal": ["--url", "https://x.modal.run", "--api-key", "test",
@@ -160,6 +253,7 @@ class Properties(unittest.TestCase):
 
     @small
     @given(st.sampled_from(["txt", "srt", "json"]), st.booleans())
+    @example("json", False)
     def test_recorded_owner(self, ext, overwrite):
         with fixture() as f:
             other = str(f.root/"b.mp4")
@@ -180,6 +274,18 @@ class Lifecycle(RuleBasedStateMachine):
         self.f = Fixture()
         self.state = "pending"
         self.posts = 0
+        self.generation = 1
+
+    @precondition(lambda self: self.state != "active")
+    @rule(change=st.booleans())
+    def register_and_extract(self, change):
+        self.generation += int(change)
+        with contextlib.closing(p.StateDB(self.f.db)) as db:
+            db.upsert_videos("g", [("a", "a", str(self.f.root/"a.mp4"), "a.mp4", 3, self.generation)])
+            if change:
+                assert self.f.row()["audio_status"] == "pending"
+            db.mark_audio_done(1, preset="copy", audio_path=self.f.audio, duration_sec=200)
+        self.state = "pending"
 
     @rule()
     def restart(self):
