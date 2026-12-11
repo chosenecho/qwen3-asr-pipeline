@@ -28,6 +28,8 @@ def extras(p, file, args, run, seed, measure, counts, url):
         seed(root, 1)
         for mode in ("sync", "async", "prefetch", "fallback", "resume"):
             def protocol():
+                for ext in ('txt', 'srt'):
+                    (root/f'out/0/0.{ext}').unlink(missing_ok=True)
                 calls = []
                 def http(method, target, **kw):
                     calls.append(method)
@@ -42,7 +44,7 @@ def extras(p, file, args, run, seed, measure, counts, url):
                 p._http_request = http
                 a = args(root, "transcribe", "--url", url, "--mode", "sync" if mode == "sync" else "async",
                          "--output-dir", root/"out", "--overwrite", "--poll-retries", 0,
-                         "--prefetch", int(mode in ("prefetch", "fallback")))
+                         "--prefetch", int(mode == "prefetch"))
                 if mode == "resume":
                     assert a.func(a) != 0
                     a.overwrite = False
@@ -94,3 +96,5 @@ def extras(p, file, args, run, seed, measure, counts, url):
                                 assert count == (n//10 if group else n), count
                         measure(f"{name}/{n}/{'group' if group else 'all'}",
                                 lambda: run(a), setup, verify, memory=True)
+
+
