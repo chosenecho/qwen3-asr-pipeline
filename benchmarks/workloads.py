@@ -1,5 +1,7 @@
 """Secondary workloads, invoked via run.py --sizes --extra."""
 import contextlib
+import io
+import json
 import sqlite3
 import subprocess
 import sys
@@ -89,11 +91,19 @@ def extras(p, file, args, run, seed, measure, counts, url, state_sizes):
                                 if name == "reconcile":
                                     (root/"a.mp3").unlink(missing_ok=True)
                         def verify():
+                            if name in ("status", "list"):
+                                with contextlib.redirect_stdout(io.StringIO()) as output:
+                                    run(a)
+                                result = json.loads(output.getvalue())
+                                expected = n//10 if group else n
+                                if name == "status":
+                                    assert sum(r["total"] for r in result["groups"]) == expected
+                                else:
+                                    assert len({r["id"] for r in result}) == min(50, expected)
+                                    assert not group or all(r["source_group"] == "0" for r in result)
                             if name in ("reset", "reconcile"):
                                 field = "asr_status" if name == "reset" else "audio_status"
                                 count = c.execute(f"SELECT count(*) FROM media_items WHERE {field}='pending'").fetchone()[0]
                                 assert count == (n//10 if group else n), count
                         measure(f"{name}/{n}/{'group' if group else 'all'}",
                                 lambda: run(a), setup, verify, memory=True)
-
-

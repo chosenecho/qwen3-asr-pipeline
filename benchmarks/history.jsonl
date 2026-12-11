@@ -1,0 +1,17 @@
+{"property": "invalid-time", "holds": {"60b2d4a": false, "v2": true}}
+{"property": "missing-result", "holds": {"60b2d4a": false, "v2": true}}
+{"property": "changed-video", "holds": {"60b2d4a": false, "v2": true}}
+{"property": "re-extract", "holds": {"60b2d4a": false, "v2": true}}
+{"property": "audio-reset", "holds": {"60b2d4a": false, "v2": true}}
+{"property": "id-phase", "holds": {"f0cffba": false, "v2": true}}
+{"property": "failed-text", "holds": {"b3a1ec8": false, "v2": true}}
+{"property": "local-recovery", "holds": {"b3a1ec8": false, "v2": true}}
+{"property": "recorded-owner", "holds": {"e976268": false, "v2": true}}
+{"property": "stem", "holds": {"6107e99": false, "v2": true}}
+{"property": "json-owner", "holds": {"ab4f8aa": false, "v2": true}}
+{"property": "prefetch-fallback", "holds": {"ab4f8aa": false, "v2": true}}
+{"property": "overwrite-restart", "holds": {"ab4f8aa": false, "v2": true}}
+{"property": "unknown", "holds": {"60b2d4a": false, "v2": true}}
+{"property": "request", "holds": {"60b2d4a": false, "v2": true}}
+{"property": "modal", "holds": {"60b2d4a": false, "v2": true}}
+{"property": "subtitle", "holds": {"60b2d4a": false, "v2": true}}

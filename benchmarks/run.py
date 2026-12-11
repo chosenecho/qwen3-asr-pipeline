@@ -241,5 +241,3 @@ with tempfile.TemporaryDirectory() as tmp:
     if opt.extra:
         from workloads import extras
         extras(p, file, args, run, seed, measure, counts, URL, opt.state_sizes)
-
-

@@ -17,4 +17,3 @@ default = true
 dev = [
     "hypothesis>=6.168.5",
 ]
-
