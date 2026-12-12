@@ -186,7 +186,7 @@ class StateDB:
                 return list(self.conn.execute("SELECT * FROM media_items ORDER BY id"))
             return list(self.conn.execute("SELECT * FROM media_items WHERE source_group=? ORDER BY id", (group,)))
 
-    def upsert_videos(self, group, records):
+    def upsert_videos(self, group, records, *, queue_audio=False):
         with self.lock, self.conn as c:
             for vid, title, path, rel, size, mtime in records:
                 key = os.path.normcase(str(slot(group, rel)))
@@ -202,6 +202,9 @@ class StateDB:
                 saved = c.execute("SELECT slot,source_fingerprint FROM media_items WHERE video_path=?", (path,)).fetchone()
                 if tuple(saved) != (key, source):
                     raise ValueError("Changed video has an active request or another output name")
+                if queue_audio:
+                    c.execute(f"""UPDATE media_items SET audio_status='pending'
+                                  WHERE video_path=? AND {IDLE_ASR}""", (path,))
 
     def mark_audio_done(self, item, *, preset, audio_path, duration_sec, **_):
         self.update(item, **CLEAR, audio_path=str(audio_path), audio_preset=preset, audio_status="done",
@@ -258,24 +261,47 @@ def cmd_extract(args):
     if not records:
         raise ValueError("No supported video files")
     with contextlib.closing(StateDB(Path(args.db))) as db:
-        db.upsert_videos(group, records)
-        selected = {rec[2] for rec in records}
+        def target_for(relative):
+            stem = root / slot(group, relative)
+            return stem.with_name(stem.name + AUDIO_PRESETS[args.preset][0])
+
+        # Match schedule's ID order and count only work, not incremental skips.
+        existing = {r["video_path"]: r for r in db.all_items(group)}
+        records.sort(key=lambda rec: existing[rec[2]]["id"] if rec[2] in existing else math.inf)
+        planned = []
+        for record in records:
+            _, _, path, rel, size, mtime = record
+            old = existing.get(path)
+            if (old and not args.overwrite and old["source_fingerprint"] == f"{size}:{mtime}"
+                    and old["video_rel_path"] == rel):
+                if args.no_retry_failed and old["audio_status"] == "failed":
+                    continue
+                target = target_for(rel)
+                if (old["audio_status"] == "done" and old["audio_preset"] == args.preset
+                        and old["audio_path"] == str(target) and target.is_file()
+                        and stamp(target) == old["audio_fingerprint"]):
+                    check_folder(target.parent, root)
+                    continue
+            planned.append(record)
+            if len(planned) == args.limit:
+                break
+
+        # Publish the whole queue before watch can see any of this batch.
+        db.upsert_videos(group, planned, queue_audio=True)
+        selected = {rec[2] for rec in planned}
+
         def extract(row):
             video = Path(row["video_path"])
-            stem = root / slot(group, row["video_rel_path"])
-            target = stem.with_name(stem.name + AUDIO_PRESETS[args.preset][0])
-            check_folder(target.parent, root)
-            if not args.overwrite and row["audio_status"] == "done" and row["audio_preset"] == args.preset:
-                if row["audio_path"] == str(target) and target.is_file() and stamp(target) == row["audio_fingerprint"]:
-                    return
+            target = target_for(row["video_rel_path"])
             with db.lock, db.conn:
                 updated = db.conn.execute(f"""UPDATE media_items SET audio_status='running', asr_status='pending',
                     asr_task_id=NULL, asr_phase=NULL, digests=NULL, asr_fingerprint=NULL, error=NULL
-                    WHERE id=? AND {IDLE_ASR}""",
+                    WHERE id=? AND audio_status='pending' AND {IDLE_ASR}""",
                     (row["id"],))
                 if not updated.rowcount:
                     raise ValueError("Verify and reset the active ASR request before re-extracting")
             try:
+                check_folder(target.parent, root)
                 encode(video, target, args.preset)
                 if stamp(video) != row["source_fingerprint"]:
                     raise ValueError("Video changed during extraction")
@@ -284,9 +310,15 @@ def cmd_extract(args):
                 db.update(row["id"], audio_status="failed", error=str(exc))
                 raise
             return True
-        rows = (r for r in db.all_items(group) if r["video_path"] in selected and
-                (args.overwrite or not args.no_retry_failed or r["audio_status"] != "failed"))
-        return schedule(rows, extract, args.workers, args.limit, args.stop)
+        rows = [r for r in db.all_items(group) if r["video_path"] in selected]
+        try:
+            return schedule(iter(rows), extract, args.workers, args.limit, args.stop)
+        finally:
+            if args.stop.is_set():
+                with db.conn as c:
+                    c.executemany(f"""UPDATE media_items SET audio_status='failed', error='Extraction cancelled'
+                                      WHERE id=? AND audio_status='pending' AND {IDLE_ASR}""",
+                                  ((r["id"],) for r in rows))
 
 
 @dataclass(frozen=True)
@@ -749,22 +781,27 @@ def cmd_transcribe(a):
     slots = threading.Semaphore(a.concurrency)
     with contextlib.closing(StateDB(Path(a.db))) as db:
         def candidates():
-            seen = set()
+            seen = {}
             while not stop.is_set():
-                waiting = False
-                before = len(seen)
+                waiting = submitted = False
                 for row in db.all_items(a.group):
-                    if row["id"] in seen or (ids and row["id"] not in ids):
+                    item = row["id"]
+                    if ids and item not in ids:
                         continue
                     if row["audio_status"] in ("pending", "running"):
+                        seen.pop(item, None)
                         waiting = True
                     if row["audio_status"] != "done" or (row["asr_status"] == "failed" and a.no_retry_failed and not a.overwrite):
                         continue
-                    seen.add(row["id"])
+                    version = (row["source_fingerprint"], row["audio_path"], row["audio_fingerprint"])
+                    if seen.get(item) == version:
+                        continue
+                    seen[item] = version
+                    submitted = True
                     yield row
                 if not a.watch:
                     break
-                if len(seen) > before:
+                if submitted:
                     # Drain before checking for rows committed during the last batch.
                     yield DRAIN
                 elif waiting:

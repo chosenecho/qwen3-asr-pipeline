@@ -1,4 +1,5 @@
 """File, network, recovery and process boundaries for the v2 pipeline."""
+import concurrent.futures
 import contextlib
 import io
 import os
@@ -18,6 +19,102 @@ from test_properties import fixture, success, small
 
 
 class Boundaries(unittest.TestCase):
+    def test_watch_concurrent(self):
+        with fixture() as f:
+            for name in ("a", "b"):
+                (f.root / (name + ".mp4")).write_bytes(b"video")
+            args = p.build_parser().parse_args(["--db", str(f.db), "extract", str(f.root), "--group", "g",
+                                                "--workers", "1", "--overwrite", "--audio-dir", str(f.root / "audio")])
+            started = threading.Event()
+            scanned = threading.Event()
+            original = p.StateDB.all_items
+            def scan(db, group):
+                rows = original(db, group)
+                if started.is_set():
+                    scanned.set()
+                return rows
+            def encode(video, target, preset):
+                if video.stem == "a":
+                    started.set()
+                    if not scanned.wait(5):
+                        raise TimeoutError("watch did not scan")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"audio")
+            with (patch.object(p, "encode", encode), patch.object(p, "probe_duration_sec", return_value=1),
+                  patch.object(p.StateDB, "all_items", scan), contextlib.redirect_stdout(io.StringIO()),
+                  concurrent.futures.ThreadPoolExecutor(1) as pool):
+                scanned.set()
+                self.assertEqual(args.func(args), 0)
+                self.assertEqual(f.run(), 0)
+                started.clear()
+                scanned.clear()
+                f.calls.clear()
+                extraction = pool.submit(args.func, args)
+                self.assertTrue(started.wait(5))
+                self.assertEqual(f.run("--watch", "--watch-interval", "0.01"), 0)
+                self.assertEqual(extraction.result(timeout=5), 0)
+            self.assertEqual(f.calls, [("POST", "transcribe")] * 2)
+
+    def test_extract_cancel(self):
+        with fixture() as f:
+            for name in ("a", "b"):
+                (f.root / (name + ".mp4")).write_bytes(b"video")
+            args = p.build_parser().parse_args(["--db", str(f.db), "extract", str(f.root), "--group", "g",
+                                                "--workers", "1", "--audio-dir", str(f.root / "audio")])
+            def cancel(*_):
+                args.stop.set()
+                raise OSError("interrupted")
+            with (patch.object(p, "encode", cancel), contextlib.redirect_stdout(io.StringIO()),
+                  contextlib.redirect_stderr(io.StringIO())):
+                self.assertEqual(args.func(args), 2)
+            self.assertEqual(f.sql("SELECT count(*) FROM media_items WHERE audio_status='failed'")[0], 2)
+            self.assertEqual(f.run("--watch"), 0)
+            self.assertFalse(f.calls)
+
+    def test_extract_registration(self):
+        with fixture() as f:
+            for name in ("a", "b", "c"):
+                (f.root / (name + ".mp4")).write_bytes(b"video")
+            def encode(video, target, preset):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"audio")
+            def extract(*args):
+                return f.run(str(f.root), "--audio-dir", str(f.root / "audio"), "--group", "g",
+                             "--workers", "1", *args, command="extract")
+            with patch.object(p, "encode", encode), patch.object(p, "probe_duration_sec", return_value=1):
+                self.assertEqual(extract(), 0)
+                self.assertEqual(f.run(), 0)
+                self.assertEqual(extract(), 0)
+            def first_worker(video, target, preset):
+                if video.stem == "a":
+                    states.append(tuple(f.sql("SELECT audio_status FROM media_items WHERE id=2")))
+                    states.append(tuple(f.sql("SELECT audio_status FROM media_items WHERE id=3")))
+                encode(video, target, preset)
+            states = []
+            with patch.object(p, "encode", first_worker), patch.object(p, "probe_duration_sec", return_value=1):
+                self.assertEqual(extract("--overwrite", "--limit", "2"), 0)
+            self.assertEqual(states, [("pending",), ("done",)])
+            f.calls.clear()
+            self.assertEqual(f.run("--watch", "--watch-interval", "0.01"), 0)
+            self.assertEqual(f.calls, [("POST", "transcribe")] * 2)
+
+    def test_watch_replaced(self):
+        with fixture() as f:
+            original = p.StateDB.all_items
+            scans = []
+            def scan(db, group):
+                scans.append(1)
+                if len(scans) == 2:
+                    f.audio.write_bytes(b"new audio")
+                    with contextlib.closing(p.StateDB(f.db)) as writer:
+                        writer.mark_audio_done(1, preset="copy", audio_path=f.audio, duration_sec=1)
+                self.assertLess(len(scans), 5)
+                return original(db, group)
+            with patch.object(p.StateDB, "all_items", scan):
+                self.assertEqual(f.run("--watch", "--mode", "sync"), 0)
+            self.assertEqual(f.calls, [("POST", "transcribe")] * 2)
+            self.assertEqual(f.row()["asr_status"], "done")
+
     @small
     @given(st.sampled_from(["media_items", "snapshot_metadata", "foreign_schema"]), st.integers(0, 10))
     def test_reject_foreign(self, table, version):
