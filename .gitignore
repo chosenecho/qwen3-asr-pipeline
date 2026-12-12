@@ -15,3 +15,6 @@ release_dist.previous/
 .*.complete.json
 *.tmp-*
 
+.hypothesis/
+*.db.extract.lock
+*.db.transcribe.lock

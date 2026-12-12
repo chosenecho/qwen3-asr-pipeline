@@ -1,0 +1,6 @@
+{"check": "full", "warm_ms": 1598.3287, "samples_ms": [2325.4244, 1998.4987, 1665.8864, 1771.8469, 1726.2239], "median_ms": 1771.8469}
+{"check": "snapshot-build", "warm_ms": 854.6951, "samples_ms": [1229.0967, 915.3763, 1179.5331, 1107.4377, 1658.8843], "median_ms": 1179.5331}
+{"check": "snapshot-lookup", "warm_ms": 1.6656, "samples_ms": [1.0045, 0.9033, 0.8287, 0.8447, 0.8592], "median_ms": 0.8592}
+{"check": "indexed", "warm_ms": 1.6159, "samples_ms": [0.112, 0.1418, 0.0741, 0.0685, 0.0781], "median_ms": 0.0781}
+{"sql": "SELECT * FROM media_items WHERE source_group='g' ORDER BY id", "plan": ["SEARCH media_items USING INDEX by_group (source_group=?)"]}
+{"sql": "SELECT id FROM media_items WHERE (txt_path='a' OR srt_path='b' OR json_path='c') AND id<>1 LIMIT 1", "plan": ["MULTI-INDEX OR", "INDEX 1", "SEARCH media_items USING INDEX txt_owner (txt_path=?)", "INDEX 2", "SEARCH media_items USING INDEX srt_owner (srt_path=?)", "INDEX 3", "SEARCH media_items USING INDEX json_owner (json_path=?)"]}
