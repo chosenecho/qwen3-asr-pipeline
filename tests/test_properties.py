@@ -2,6 +2,7 @@
 import contextlib
 import concurrent.futures
 import io
+import json
 import os
 import sqlite3
 import tempfile
@@ -77,6 +78,42 @@ def fixture():
 
 
 class Properties(unittest.TestCase):
+    def test_json_overwrite(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing), fixture() as f:
+                self.assertEqual(f.run("--save-json"), 0)
+                raw = Path(f.row()["json_path"])
+                if missing:
+                    raw.unlink()
+                with patch(__name__ + ".success", b'{"status":"completed","text":"updated"}'):
+                    self.assertEqual(f.run("--overwrite", "--language", "en"), 0)
+                row = f.row()
+                self.assertEqual(row["json_path"], str(raw))
+                self.assertEqual(json.loads(raw.read_bytes())["text"], "updated")
+                self.assertEqual(f.txt.read_text(), "updated\n")
+                self.assertEqual(set(json.loads(row["digests"])), {"txt", "srt", "json"})
+                raw.write_text("stale")
+                self.assertEqual(f.run("--apply", command="reconcile"), 0)
+                self.assertEqual(f.row()["asr_status"], "pending")
+
+    def test_json_overwrite_resume(self):
+        with fixture() as f:
+            self.assertEqual(f.run("--save-json"), 0)
+            raw = Path(f.row()["json_path"])
+            raw.unlink()
+            replace = os.replace
+            def interrupt(src, dest):
+                if dest == raw:
+                    raise OSError("interrupted JSON replacement")
+                replace(src, dest)
+            with patch.object(os, "replace", interrupt):
+                self.assertEqual(f.run("--overwrite"), 2)
+            self.assertEqual(f.row()["asr_task_id"], "known")
+            f.calls.clear()
+            self.assertEqual(f.run(), 0)
+            self.assertEqual(f.calls, [("GET", "known"), ("DELETE", "known")])
+            self.assertTrue(raw.is_file())
+
     def test_reconcile_active(self):
         for failure in ("POST", "GET", "submitting", "sync"):
             with self.subTest(failure=failure), fixture() as f:

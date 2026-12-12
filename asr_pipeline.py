@@ -690,7 +690,7 @@ def async_mode(row, args, ep):
 def transcribe(db, client, row, root, slots):
     a, ep, item = client.args, client.ep, row["id"]
     audio = Path(row["audio_path"])
-    paths = db.paths(row, root, a.save_json or bool(row["json_path"] and not a.overwrite))
+    paths = db.paths(row, root, a.save_json or bool(row["json_path"]))
     if not audio.is_file() or not audio.stat().st_size or (row["audio_fingerprint"] and stamp(audio) != row["audio_fingerprint"]):
         raise ValueError(f"Missing or changed audio: {audio}; run extract")
     fp = request_fingerprint(row, audio, ep, a)
@@ -969,7 +969,9 @@ def build_parser():
     tr.add_argument("--mode", choices=["auto", "sync", "async"], default="auto")
     tr.add_argument("--prefetch", type=int, default=1)
     tr.add_argument("--poll-retries", type=int, default=3)
-    for flag in ("save-json", "watch", "keep-remote-task"):
+    tr.add_argument("--save-json", action="store_true",
+                    help="Save raw JSON. Overwrites also refresh previously tracked JSON.")
+    for flag in ("watch", "keep-remote-task"):
         tr.add_argument("--"+flag, action="store_true")
     for flag, value in [("async-threshold", 150), ("task-timeout", 7200), ("poll-interval", 3), ("watch-interval", 5)]:
         tr.add_argument("--"+flag, type=float, default=value)
