@@ -135,6 +135,10 @@ CLEAR = dict(asr_status="pending", asr_task_id=None, asr_fingerprint=None, asr_p
              digests=None, progress=0, error=None)
 
 
+IDLE_ASR = """asr_status <> 'running' AND asr_task_id IS NULL
+              AND coalesce(asr_phase,'') NOT IN ('submitting','submission_unknown')"""
+
+
 class StateDB:
     def __init__(self, db_path):
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -187,13 +191,13 @@ class StateDB:
             for vid, title, path, rel, size, mtime in records:
                 key = os.path.normcase(str(slot(group, rel)))
                 source = f"{size}:{mtime}"
-                c.execute("""INSERT INTO media_items(source_group,video_id,title,video_path,video_rel_path,slot,source_fingerprint)
+                c.execute(f"""INSERT INTO media_items(source_group,video_id,title,video_path,video_rel_path,slot,source_fingerprint)
                     VALUES (?,?,?,?,?,?,?) ON CONFLICT(video_path) DO UPDATE SET
                     source_fingerprint=excluded.source_fingerprint, audio_status='pending',
                     asr_status='pending', asr_phase=NULL, asr_task_id=NULL, asr_fingerprint=NULL,
                     audio_fingerprint=NULL, digests=NULL, error=NULL
                     WHERE source_fingerprint<>excluded.source_fingerprint AND slot=excluded.slot
-                    AND asr_status<>'running' AND coalesce(asr_phase,'') NOT IN ('submitting','submission_unknown')""",
+                    AND {IDLE_ASR}""",
                           (group, vid, title, path, rel, key, source))
                 saved = c.execute("SELECT slot,source_fingerprint FROM media_items WHERE video_path=?", (path,)).fetchone()
                 if tuple(saved) != (key, source):
@@ -265,9 +269,9 @@ def cmd_extract(args):
                 if row["audio_path"] == str(target) and target.is_file() and stamp(target) == row["audio_fingerprint"]:
                     return
             with db.lock, db.conn:
-                updated = db.conn.execute("""UPDATE media_items SET audio_status='running', asr_status='pending',
+                updated = db.conn.execute(f"""UPDATE media_items SET audio_status='running', asr_status='pending',
                     asr_task_id=NULL, asr_phase=NULL, digests=NULL, asr_fingerprint=NULL, error=NULL
-                    WHERE id=? AND asr_status<>'running' AND coalesce(asr_phase,'') NOT IN ('submitting','submission_unknown')""",
+                    WHERE id=? AND {IDLE_ASR}""",
                     (row["id"],))
                 if not updated.rowcount:
                     raise ValueError("Verify and reset the active ASR request before re-extracting")
@@ -774,7 +778,7 @@ def cmd_transcribe(a):
 def reconcile(db, a):
     root = Path(a.output_dir).resolve()
     conflicts = 0
-    repairs = {}
+    repairs = []
     for r in db.all_items(a.group):
         try:
             paths = db.paths(r, root, True)
@@ -798,11 +802,29 @@ def reconcile(db, a):
             fields = CLEAR
         else:
             continue
-        print("apply" if a.apply else "plan", r["id"], fields["asr_status"])
+        if fields["asr_status"] == "pending" and (
+                r["asr_status"] == "running" or r["asr_task_id"] is not None
+                or r["asr_phase"] in ("submitting", "submission_unknown")):
+            print("conflict", r["id"], "ASR request preserved; verify before reset or overwrite")
+            conflicts += 1
+            continue
         if a.apply:
-            repairs.setdefault(tuple(fields.items()), []).append(r["id"])
-    for fields, items in repairs.items():
-        db.update_many(items, dict(fields))
+            repairs.append((r, fields))
+        else:
+            print("plan", r["id"], fields["asr_status"])
+
+    # Keep filesystem checks outside the write transaction. Only repair unchanged rows.
+    with db.lock, db.conn as c:
+        if repairs:
+            c.execute("BEGIN IMMEDIATE")
+        for row, fields in repairs:
+            if c.execute("SELECT * FROM media_items WHERE id=?", (row["id"],)).fetchone() != row:
+                print("conflict", row["id"], "record changed during scan")
+                conflicts += 1
+                continue
+            assignments = ",".join(f"{key}=?" for key in fields)
+            c.execute(f"UPDATE media_items SET {assignments} WHERE id=?", (*fields.values(), row["id"]))
+            print("apply", row["id"], fields["asr_status"])
     return 2 if conflicts else 0
 
 

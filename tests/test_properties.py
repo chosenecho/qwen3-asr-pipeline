@@ -77,6 +77,38 @@ def fixture():
 
 
 class Properties(unittest.TestCase):
+    def test_reconcile_active(self):
+        for failure in ("POST", "GET", "submitting", "sync"):
+            with self.subTest(failure=failure), fixture() as f:
+                if failure in ("POST", "GET"):
+                    f.fail = failure
+                    self.assertEqual(f.run(), 2)
+                else:
+                    f.sql(f"UPDATE media_items SET asr_phase='{failure}', asr_status='running'")
+                before = f.row()
+                if failure == "GET":
+                    (f.root / "a.mp4").write_bytes(b"changed")
+                else:
+                    f.audio.unlink()
+                for flags in ([], ["--apply"]):
+                    self.assertEqual(f.run(*flags, command="reconcile"), 2)
+                    self.assertEqual(f.row(), before)
+                f.calls.clear()
+                f.run()
+                self.assertNotIn(("POST", "tasks"), f.calls)
+
+    def test_reconcile_changed_after_scan(self):
+        with fixture() as f:
+            f.audio.unlink()
+            original = p.StateDB.all_items
+            def scan(db, group):
+                rows = original(db, group)
+                f.sql("UPDATE media_items SET asr_phase='submission_unknown'")
+                return rows
+            with patch.object(p.StateDB, "all_items", scan):
+                self.assertEqual(f.run("--apply", command="reconcile"), 2)
+            self.assertEqual(f.row()["asr_phase"], "submission_unknown")
+
     @given(st.sampled_from([{}, [], {"data": {}}, {"text": 5}, {"success": False, "text": "x"},
                             {"segments": "bad"}, {"words": []}]))
     def test_missing_result(self, payload):
