@@ -61,4 +61,4 @@ node --test tests/test_pi_contract.mjs
 python benchmarks/history.py
 ```
 
-See the [development plan](DEVELOPMENT_PLAN.md), [defect register](docs/defects.md) and [performance report](docs/results.md) for workloads, evidence and limitations.
+See the [current development plan](DEVELOPMENT_PLAN.md) for upcoming work. The [archived v2 plan](docs/DEVELOPMENT_PLAN_v2.md), [defect register](docs/defects.md) and [performance report](docs/results.md) document the v2 workloads, evidence and limitations.
