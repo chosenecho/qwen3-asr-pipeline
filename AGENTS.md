@@ -1,14 +1,20 @@
 # AGENTS.md — qwen3-asr-pipeline
 
-Python >= 3.12 (stdlib only + `ffmpeg`/`ffprobe`) + Node >= 22.13 (contract test).
+开发前阅读 [PRD.md](PRD.md) 及 [Server 的 PRD.md](../qwen3-asr-server/PRD.md)。
 
-## Key Invariants
-1. **Shared output layout**: `asr_pipeline.py` and `.pi/extensions/qwen-asr.ts` write `<stem>.txt`, `<stem>.srt`, and optional `<stem>.json` atomically via `.tmp` rename, with no `.complete.json` lock file between clients.
-2. **Modal sync routing**: Modal deployments run `ENABLE_ASYNC_TASKS=false`. Both `asr_pipeline.py` (`_is_modal_url` / `Modal-Key`) and `.pi/extensions/qwen-asr.ts` route `mode="auto"` on Modal to `POST /v1/asr/transcribe`, and fall back on 503 `ASYNC_TASKS_DISABLED`.
-3. **Single subtitle generation**: Async polling builds `.srt` locally from returned `segments` without a redundant `/subtitle` HTTP fetch.
+## 核心目标
 
-## Verification
-```bash
-python -m unittest discover -s tests -v
-node --test tests/test_pi_contract.mjs
-```
+- **极致效率**：充分发挥 Server 的处理能力，消除全链路性能瓶颈。
+- **极致可靠**：保证任务可恢复、结果完整、数据安全。
+- **极致简单**：降低使用成本与维护成本。
+
+## 开发原则
+
+- Pipeline 根据 Server 设计。
+- 仅维护独立 CLI，不再维护 Pi 扩展。
+- 不限制技术路线，允许推翻现有架构和实现，不受历史设计约束。
+- 从全链路出发进行优化，以实际数据为决策依据。
+- 充分利用并行处理、异步执行、预取和流水线。
+- 优先自动化，提供合理默认值，减少用户配置和人工操作。
+- 不以牺牲转录质量和数据可靠性为代价换取性能。
+- 保持代码简洁，避免过度设计和不必要的兼容。

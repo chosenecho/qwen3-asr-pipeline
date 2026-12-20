@@ -29,11 +29,12 @@ The first extract initializes `data/pipeline-v2.db`. Use `--db PATH` **before** 
 ## Routing and recovery
 
 - Auto mode uses synchronous transcription for Modal URLs or Modal authentication headers. For other endpoints, recordings longer than 150 seconds use asynchronous tasks by default. A 503 with `ASYNC_TASKS_DISABLED` during submission falls back to synchronous transcription, including when prefetch is on.
-- `--prefetch N` permits up to N extra workers to prepare or submit requests beyond the active polling/sync limit. `--watch` follows the current extraction batch and rechecks after draining. Start it after registration. Pending audio left by a limited or interrupted extraction can keep watch waiting. Complete extraction or interrupt with Ctrl+C.
+- `--prefetch N` permits up to N extra workers to prepare or submit requests beyond the active polling/sync limit. `--watch` follows the current extraction batch and rechecks after draining. Start it after registration. Extraction marks the selected batch pending before workers start, including overwrites. Skipped matching files do not count toward the extraction limit. Watch rechecks changed audio versions and skips failed extractions. A hard crash can leave unfinished audio waiting. Resume extraction or interrupt watch with Ctrl+C.
+- If changed inputs would invalidate an active or uncertain request, `reconcile` reports a conflict and returns 2. `--apply` preserves the request and repairs other safe rows. Verify the remote outcome before resetting or overwriting.
 - To resume a paused task, repeat the original transcribe command with the same endpoint and options. A saved task ID is polled directly. A local timeout or missing remote task keeps that identity. An unknown submission outcome requires manual verification at the server before using `--overwrite` or resetting. Either can duplicate work.
 - Each stage allows one Python writer per database. OS locks release on process exit. Empty `.lock` files beside the database can remain. Use one database per output tree. Pi and other databases do not participate in these locks.
 - Output files are `<stem>.txt`, `<stem>.srt` and optionally `<stem>.json` under the group and relative folder. Async subtitles come from returned segments. Each file is replaced atomically. A crash can leave a mixed set. The database stores SHA-256 digests before replacement and validates them before recovering. No completion marker is created.
-- A complete, untracked set such as Pi output is left untouched without claiming its provenance. Partial untracked sets require review before explicit overwrite. Keep the original output root for tracked rows. To get missing raw JSON after a successful text-only run, use `--save-json --overwrite`.
+- A complete, untracked set such as Pi output is left untouched without claiming its provenance. Partial untracked sets require review before explicit overwrite. Keep the original output root for tracked rows. To get missing raw JSON after a successful text-only run, use `--save-json --overwrite`. Once a row tracks JSON, overwrites refresh it alongside TXT and SRT even when you omit `--save-json`.
 - SQLite uses WAL with synchronous NORMAL. Process interruptions are recoverable. Power failure can roll back recent commits. Source and audio stamps use file size and modification time. Use explicit overwrite after replacing content while preserving both.
 
 ```powershell
@@ -60,4 +61,4 @@ node --test tests/test_pi_contract.mjs
 python benchmarks/history.py
 ```
 
-See the [development plan](DEVELOPMENT_PLAN.md), [defect register](docs/defects.md) and [performance report](docs/results.md) for workloads, evidence and limitations.
+See the [current development plan](DEVELOPMENT_PLAN.md) for upcoming work. The [archived v2 plan](docs/DEVELOPMENT_PLAN_v2.md), [defect register](docs/defects.md) and [performance report](docs/results.md) document the v2 workloads, evidence and limitations.
