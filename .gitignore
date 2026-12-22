@@ -5,6 +5,8 @@ release_dist/
 *.db-wal
 *.db-shm
 .venv/
+*.egg-info/
+build/
 __pycache__/
 *.pyc
 .archify/

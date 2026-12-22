@@ -4,10 +4,20 @@ version = "0.1.0"
 description = "Batch audio extraction and transcription for Qwen3-ASR HTTP services"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "httpx>=0.28,<1",
+    "rich>=15.0.0",
+]
 
-[tool.uv]
-package = false
+[project.scripts]
+asr = "asr_cli:main"
+
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["asr_cli", "asr_pipeline", "asr_m5", "asr_media", "asr_progress", "asr_amd"]
 
 [[tool.uv.index]]
 url = "https://pypi.org/simple"
@@ -16,4 +26,5 @@ default = true
 [dependency-groups]
 dev = [
     "hypothesis>=6.168.5",
+    "ruff>=0.17.8",
 ]

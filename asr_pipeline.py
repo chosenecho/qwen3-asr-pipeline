@@ -79,7 +79,14 @@ def slot(group, relative):
 
 def check_folder(folder, root):
     # A linked directory could let different lexical slots target the same file.
-    if not folder.is_relative_to(root) or folder.resolve() != folder:
+    if not folder.is_relative_to(root):
+        raise ValueError(f"Output directory alias: {folder}")
+    resolved = folder.resolve()
+    # On Windows a concurrent mkdir can transiently leave the extended-length
+    # prefix on resolve(). Re-check the real path without stripping aliases.
+    if os.name == "nt" and str(resolved) == "\\\\?\\" + str(folder):
+        resolved = folder.resolve()
+    if resolved != folder:
         raise ValueError(f"Output directory alias: {folder}")
 
 
@@ -602,6 +609,9 @@ class AsrClient:
             except Exception as exc:
                 retryable = isinstance(exc, (TimeoutError, ConnectionError, OSError, urllib.error.URLError)) or (isinstance(exc, AsrHttpError) and (exc.status == 429 or exc.status >= 500))
                 if not retryable or errors >= self.args.poll_retries:
+                    # Do not attempt the next upload over a broken connection.
+                    if isinstance(exc, (ConnectionError, TimeoutError, urllib.error.URLError)):
+                        self.stop.set()
                     raise RuntimeError(f"Polling paused: {exc}; task identity retained. A missing/expired task requires explicit reset or overwrite.") from exc
                 delay = min(30.0, 2.0 ** errors)
                 if isinstance(exc, AsrHttpError) and exc.retry_after is not None:
@@ -626,8 +636,9 @@ class AsrClient:
             print(f"[WARN] Remote cleanup failed for {task_id}: {exc}", file=sys.stderr)
 
 
-def request_fingerprint(row, audio, ep, args):
-    identity = [row["source_fingerprint"], row["audio_fingerprint"], str(audio), stamp(audio),
+def request_fingerprint(row, audio, ep, args, *, submitted=False):
+    identity = [row["source_fingerprint"], row["audio_fingerprint"], str(audio),
+                row["audio_fingerprint"] if submitted else stamp(audio),
                 ep.base_url, args.language, ep.include_words]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
@@ -687,14 +698,17 @@ def async_mode(row, args, ep):
     return seconds > args.async_threshold if seconds is not None else Path(row["audio_path"]).stat().st_size > 3145728
 
 
-def transcribe(db, client, row, root, slots):
+def transcribe(db, client, row, root, slots, *, m5=False):
     a, ep, item = client.args, client.ep, row["id"]
     audio = Path(row["audio_path"])
     paths = db.paths(row, root, a.save_json or bool(row["json_path"]))
-    if not audio.is_file() or not audio.stat().st_size or (row["audio_fingerprint"] and stamp(audio) != row["audio_fingerprint"]):
-        raise ValueError(f"Missing or changed audio: {audio}; run extract")
-    fp = request_fingerprint(row, audio, ep, a)
     task = None if a.overwrite else row["asr_task_id"]
+    # M5 can resume a known task without the local upload cache.
+    submitted = m5 and bool(task)
+    if not submitted and (not audio.is_file() or not audio.stat().st_size or
+                          (row["audio_fingerprint"] and stamp(audio) != row["audio_fingerprint"])):
+        raise ValueError(f"Missing or changed audio: {audio}; run extract")
+    fp = request_fingerprint(row, audio, ep, a, submitted=submitted)
     if not a.overwrite:
         if task and fp != row["asr_fingerprint"]:
             raise ValueError("Active request changed; verify before using --overwrite")
@@ -711,6 +725,8 @@ def transcribe(db, client, row, root, slots):
                 if row["asr_status"] == "done":
                     return False
                 finish(db, item)
+                if m5 and task and not a.keep_remote_task:
+                    client.delete(task)
                 return True
     if client.stop.is_set():
         return False
@@ -729,8 +745,15 @@ def transcribe(db, client, row, root, slots):
             if submit:
                 try:
                     task = client.submit(audio)
+                except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+                    client.stop.set()
+                    # A refused connection never sent the request. A timeout or
+                    # reset after connecting must retain the unknown outcome.
+                    if isinstance(getattr(exc, "reason", exc), ConnectionRefusedError):
+                        db.update(item, asr_phase=None)
+                    raise
                 except AsrHttpError as exc:
-                    if exc.status == 503 and "ASYNC_TASKS_DISABLED" in str(exc):
+                    if not m5 and exc.status == 503 and "ASYNC_TASKS_DISABLED" in str(exc):
                         db.update(item, asr_phase="sync")
                     else:
                         if 400 <= exc.status < 500 and exc.status not in (408, 429):
@@ -742,12 +765,16 @@ def transcribe(db, client, row, root, slots):
             if client.stop.is_set():
                 return False
             result = client.poll(task, db, item) if task else client.sync(audio)
-            if request_fingerprint(row, audio, ep, a) != fp:
+            if m5 and stamp(Path(row["video_path"])) != row["source_fingerprint"]:
+                raise ValueError("Source changed during transcription")
+            if request_fingerprint(row, audio, ep, a, submitted=submitted) != fp:
                 raise ValueError("Audio changed during request")
             hashes = {k: hashlib.sha256(v).hexdigest() for k, v in contents(paths, *result).items()}
             db.update(item, asr_phase="writing", digests=json.dumps(hashes),
                       json_path=str(paths["json"]) if "json" in paths else None)
             write_transcript(paths, *result)
+            if m5 and not intact(paths, {"digests": json.dumps(hashes)}):
+                raise ValueError("Output verification failed")
             finish(db, item)
         if task and not a.keep_remote_task:
             client.delete(task)

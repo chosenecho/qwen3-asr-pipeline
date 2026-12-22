@@ -19,6 +19,38 @@ from test_properties import fixture, success, small
 
 
 class Boundaries(unittest.TestCase):
+    def test_connection_loss_pauses_before_next_upload(self):
+        with fixture() as f, contextlib.closing(p.StateDB(f.db)) as db:
+            db.upsert_videos("g", [("b", "b", str(f.root/"b.mp4"), "b.mp4", 3, 1)])
+            db.mark_audio_done(2, preset="asr-mp3", audio_path=f.audio, duration_sec=200)
+            f.fail = "GET"
+            flags = ("--concurrency", "1", "--prefetch", "0")
+            self.assertEqual(f.run(*flags), 2)
+            self.assertEqual(f.calls, [("POST", "tasks"), ("GET", "known")])
+            self.assertEqual(f.row()["asr_task_id"], "known")
+            f.fail = ""
+            self.assertEqual(f.run(*flags), 0)
+            self.assertEqual(f.calls.count(("POST", "tasks")), 2)
+
+    def test_only_refusal_can_be_retried_after_connect_failure(self):
+        for failure in [ConnectionRefusedError(), ConnectionResetError(), TimeoutError()]:
+            with self.subTest(failure=failure), fixture() as f:
+                with patch.object(f, "http", side_effect=urllib.error.URLError(failure)):
+                    self.assertEqual(f.run(), 2)
+                self.assertEqual(f.run(), 0 if isinstance(failure, ConnectionRefusedError) else 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows path resolution")
+    def test_concurrent_mkdir_rechecks_transient_alias_only(self):
+        root = Path.cwd()
+        folder = root / "audio" / "group"
+        other = root / "unrelated"
+        extended = Path("\\\\?\\" + str(folder))
+        with patch.object(Path, "resolve", side_effect=[extended, folder]):
+            p.check_folder(folder, root)
+        with patch.object(Path, "resolve", side_effect=[other, folder]):
+            with self.assertRaisesRegex(ValueError, "alias"):
+                p.check_folder(folder, root)
+
     def test_watch_concurrent(self):
         with fixture() as f:
             for name in ("a", "b"):

@@ -1,6 +1,55 @@
 # qwen3-asr-pipeline
 
-Python v2 extracts audio with ffmpeg and transcribes it via a Qwen3 ASR HTTP endpoint. The runtime requires Python 3.12+ and ffmpeg/ffprobe on PATH. The Pi extension in `.pi/extensions/qwen-asr.ts` runs independently.
+## 独立 CLI（M4）
+
+使用 uv 管理 Python 3.12+ 和依赖，将 FFmpeg、FFprobe 加入 PATH。在仓库根目录运行以下命令。已有全局安装时，最后一行会刷新工具环境。
+
+```powershell
+uv sync --locked --dev
+uv run --locked asr --help
+uv tool install --force --editable .
+```
+
+默认使用内置 AMD 算力机。需要本机已配置 `pc` 和 SSH 别名 `pc-gpu`，算力机上已部署 [M5 服务](../qwen3-asr-server/docs/M5.md)。有待处理文件或运行 `asr health` 时自动复用或启动服务，读取密钥并建立私有隧道。预览、查询本地状态和全部跳过时无需联网。
+
+```powershell
+asr "D:\视频资料" --dry-run
+asr health
+asr "D:\视频资料"
+asr status
+# 如需取消，使用 status 显示的远程任务 ID，并指定提交时的端点
+asr cancel TASK_ID --endpoint amd
+asr "D:\访谈.wav" -o "D:\访谈结果" --endpoint studio
+```
+
+退出时关闭本次隧道。仅当服务由本次启动、队列和连接检查通过且没有其他使用者时才停止服务。启动失败或超时也执行同样的检查。无法确认时保留作业并显示 ID，可用 `pc jobs` 核实。取消命令只连接运行中的服务。
+
+默认端点为 `amd`，可用 `ASR_ENDPOINT` 更改。显式设置 `ASR_AMD_BASE_URL` 时使用手动模式，按需设置 `ASR_AMD_API_KEY`。命名端点如 `studio` 读取 `ASR_STUDIO_BASE_URL` 和 `ASR_STUDIO_API_KEY`。手动地址、其他命名端点和 `--url` 均无需 pc 或 SSH。
+
+每个输入在旁边创建独立的 `<名称>_transcripts` 目录。TXT、SRT 和含逐词时间戳的完整 JSON 按原目录并排保存。`.asr` 保存任务库和缓存，不要删除或混用。相同命令可继续任务，完整结果自动跳过。`asr status -o 输出目录` 可查询指定库，不带路径时读取最近一次运行的输出库。
+
+每次处理一个远程任务，同时最多在本地准备下一个文件。支持的音频在限额内直接上传。视频取第一条音轨，优先原样封装，例如 AAC 用 M4A，Opus 用 MKA。无法直接封装或文件过大时，转成 16 kHz 单声道 FLAC。上传文件上限为 500 MiB，时长上限为 8 小时。转换后仍超限的文件会报告失败。
+
+三种结果校验通过后清理远程任务和生成的音频，`--keep-audio` 可保留本地缓存。原件始终保留。Ctrl+C 中断本地运行，远程任务继续。显式取消返回 `cancelling` 表示服务仍在处理取消请求。失败和取消时保留缓存。
+
+重复原命令优先恢复已知任务 ID。提交结果未知时请先核实服务端，避免重复提交。使用 `--overwrite` 前检查输出目录，它允许替换已有文件，不能覆盖处理中或结果未知的请求。
+
+### 进度和恢复
+
+终端显示批次和当前文件两条进度。批次只统计本次需要处理的文件，完成首个文件后按平均耗时估算剩余时间。文件进度来自服务端完成的片段比例，倍速和剩余时间为估算值。片段时长不一，短文件可能在首次更新前就完成。重定向到日志时逐行输出。恢复旧任务的批次省略平均倍速。
+
+| 运行情况 | 处理方式 |
+|---|---|
+| 连接中断、轮询超时或服务暂不可用 | 自动等待重试，默认依次等待 1、2、4、8、16 秒。内置 AMD 模式会自动重建失效的 SSH 隧道。仍未恢复时暂停，服务恢复后重复原命令。 |
+| 已知任务 ID | 优先查询原任务。服务重启后可能重新处理该文件，进度可以回退。用 `asr status` 查看本地最后记录的进度和 ID。 |
+| 提交待核实 | 服务可能已接收文件。先核对端点和服务记录，CLI 不会自动重传，`--overwrite` 也不会跳过保护。 |
+| 任务不存在或响应无效 | 保留原 ID，检查端点和服务记录。纠正后重复原命令。 |
+| 磁盘写入失败 | 腾出空间后重复原命令。优先校验已写文件，必要时从原任务重新获取结果。 |
+| 单文件准备或识别失败 | 其他文件继续，最后汇总失败原因。处理原因后重跑即可。 |
+
+## Legacy Python v2
+
+The following commands apply only to existing v2 libraries. They have separate storage and defaults. Do not point v2 commands at the new CLI's state database.
 
 ## Start a new library
 
@@ -28,6 +77,8 @@ The first extract initializes `data/pipeline-v2.db`. Use `--db PATH` **before** 
 
 ## Routing and recovery
 
+For the single-worker AMD server, use `--mode async --concurrency 1 --prefetch 0` even for short files. Leave `--language` unset. Add `--save-json --include-words` for word timestamps. Once polling exhausts its connection retries, the CLI pauses new submissions and retains the remote task ID. Restore the connection and repeat the same command. A refused connection before upload can be retried. A lost submission response still requires verification.
+
 - Auto mode uses synchronous transcription for Modal URLs or Modal authentication headers. For other endpoints, recordings longer than 150 seconds use asynchronous tasks by default. A 503 with `ASYNC_TASKS_DISABLED` during submission falls back to synchronous transcription, including when prefetch is on.
 - `--prefetch N` permits up to N extra workers to prepare or submit requests beyond the active polling/sync limit. `--watch` follows the current extraction batch and rechecks after draining. Start it after registration. Extraction marks the selected batch pending before workers start, including overwrites. Skipped matching files do not count toward the extraction limit. Watch rechecks changed audio versions and skips failed extractions. A hard crash can leave unfinished audio waiting. Resume extraction or interrupt watch with Ctrl+C.
 - If changed inputs would invalidate an active or uncertain request, `reconcile` reports a conflict and returns 2. `--apply` preserves the request and repairs other safe rows. Verify the remote outcome before resetting or overwriting.
@@ -51,14 +102,12 @@ The unchanged Release tool still reads `data/pipeline.db` and `data/transcripts`
 
 ## Verification
 
-Use Node 22.13+ for Pi contracts. Hypothesis is a development dependency only.
+Hypothesis is a development dependency only.
 
 ```powershell
-uv sync --frozen --dev
-.\.venv\Scripts\Activate.ps1
-python -m unittest discover -s tests -v
-node --test tests/test_pi_contract.mjs
-python benchmarks/history.py
+uv sync --locked --dev
+uv run --locked python -X utf8 -m unittest discover -s tests -v
+uv run --locked python benchmarks/history.py
 ```
 
 See the [current development plan](DEVELOPMENT_PLAN.md) for upcoming work. The [archived v2 plan](docs/DEVELOPMENT_PLAN_v2.md), [defect register](docs/defects.md) and [performance report](docs/results.md) document the v2 workloads, evidence and limitations.
