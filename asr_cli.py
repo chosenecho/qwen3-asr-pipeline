@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import json
 import os
 import sqlite3
 import subprocess
@@ -11,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import asr_amd
+import asr_delivery as delivery
 import asr_media
 import asr_pipeline as core
 from asr_m5 import Client
@@ -21,15 +23,29 @@ def parser():
     p = argparse.ArgumentParser(
         prog="asr", description="批量转录音视频，重复原命令可继续。"
     )
-    p.add_argument("input", help="文件、目录、status、health 或 cancel")
-    p.add_argument("task_id", nargs="?", help="cancel 的远程任务 ID")
+    p.add_argument(
+        "input", help="文件、目录、status、health、cancel、cleanup 或 migrate"
+    )
+    p.add_argument(
+        "task_id", nargs="?", help="cancel 的远程任务 ID 或 migrate 的旧库路径"
+    )
     p.add_argument("-o", "--output-dir", type=Path, help="独立输出目录")
     endpoint = p.add_mutually_exclusive_group()
     endpoint.add_argument("--endpoint", help="已配置的 M5 端点名，默认 amd")
     endpoint.add_argument("--url", help="M5 服务根地址")
     p.add_argument("--dry-run", action="store_true", help="仅预览，不写入、不联网")
+    p.add_argument(
+        "--offline", action="store_true", help="仅从本地恢复或修复，不连接服务器"
+    )
+    p.add_argument("--evidence", type=Path, help="历史迁移的已核实媒体证据 JSON")
+    p.add_argument("--archive-dir", type=Path, help="历史迁移的原始三件套根目录")
     p.add_argument("--keep-audio", action="store_true", help="保留提取的音频")
     p.add_argument("--overwrite", action="store_true", help="重做已结束的任务")
+    p.add_argument(
+        "--verify-source",
+        action="store_true",
+        help="完整核验已登记的原件 SHA-256，摘要缺失或不符时保留旧记录",
+    )
     p.add_argument(
         "--save-json",
         action="store_true",
@@ -55,15 +71,20 @@ def last_library():
 def read_rows(db_path):
     if not db_path.is_file():
         return []
-    # A read-only WAL connection can otherwise create sidecars during preview.
-    query = (
-        "?mode=ro" if Path(str(db_path) + "-wal").exists() else "?mode=ro&immutable=1"
-    )
-    with contextlib.closing(
-        sqlite3.connect(db_path.as_uri() + query, uri=True)
-    ) as conn:
+    with contextlib.closing(core.read_database(db_path)) as conn:
+        core.validate_schema(conn)
         conn.row_factory = sqlite3.Row
         return list(conn.execute("SELECT * FROM media_items ORDER BY id"))
+
+
+def gap_notice(row):
+    if row["asr_status"] != "done" or dict(row).get("transcript_version") != "2.0.0":
+        return ""
+    summary = json.loads(row["receipt"] or "{}").get("summary", {})
+    count = summary.get("gaps")
+    if type(count) is not int or count <= 0 or summary.get("version") != "2.0.0":
+        raise ValueError("缺少有效的降级交付记录")
+    return f"部分时间戳不可用，降级 {count} 片，SRT 跳过 {count} 条"
 
 
 def status(output):
@@ -83,6 +104,7 @@ def status(output):
             f"{row['progress'] or 0:.0%}" if row["asr_phase"] == "polling" else "",
             row["asr_task_id"] or "",
             row["error"] or "",
+            gap_notice(row),
         )
     return 0
 
@@ -120,33 +142,68 @@ def scan(source, output):
         seen[key] = rel
         st = path.stat()
         records.append(
-            (path.stem, path.stem, str(path), rel, st.st_size, st.st_mtime_ns)
+            (
+                path.stem,
+                path.stem,
+                str(path),
+                rel,
+                st.st_size,
+                st.st_mtime_ns,
+                core.scan_version(st),
+            )
         )
     if not records:
         raise ValueError("没有支持的音视频文件")
     return records
 
 
-def plan(records, rows, output, overwrite):
+def plan(records, rows, output, overwrite, verify_source=False):
     owners = {r["slot"].casefold(): r for r in rows}
     for record in records:
-        _, _, path, rel, size, mtime = record
+        _, _, path, rel, size, mtime, version = record
         row = owners.get(str(core.slot(output.name, rel)).casefold())
         paths = core.build_output_paths(output.parent, output.name, rel, True)
         core.check_folder(paths["txt"].parent, output)
         if any(
-            p.is_symlink() or (p.exists() and not p.is_file()) for p in paths.values()
+            p.is_symlink()
+            or (p.exists() and (not p.is_file() or p.stat().st_nlink != 1))
+            for p in paths.values()
         ):
             raise ValueError(f"输出路径不安全 {rel}")
         if row and Path(row["video_path"]) != Path(path):
             raise ValueError(f"输出已属于其他来源 {rel}")
         changed = row and row["source_fingerprint"] != f"{size}:{mtime}"
+        metadata = dict(row) if row else {}
+        if metadata.get("source_version"):
+            changed = changed or version != row["source_version"].rsplit(":", 1)[0]
+        if verify_source and row and (row["txt_path"] or row["asr_task_id"]):
+            expected = metadata.get("source_sha256")
+            if not expected:
+                yield "缺少原件摘要", record
+                continue
+            source = Path(path)
+            if asr_media.digest(source, core.file_version(source)) != expected:
+                yield "原件摘要不符", record
+                continue
         if (
             row
             and row["asr_phase"] in ("submitting", "submission_unknown")
             and not row["asr_task_id"]
         ):
             action = "提交待核实"
+        elif row and (
+            row["asr_phase"] == "upload_conflict"
+            or (
+                (
+                    metadata.get("writing")
+                    or row["asr_phase"] in ("receiving", "received")
+                )
+                and not metadata.get("receipt")
+            )
+        ):
+            action = "请求冲突"
+        elif row and metadata.get("receipt") and row["asr_status"] == "running":
+            action = "请求冲突" if overwrite else "本地恢复"
         elif row and (row["asr_task_id"] or row["asr_status"] == "running"):
             action = "请求冲突" if changed or overwrite else "恢复"
         elif overwrite:
@@ -159,6 +216,10 @@ def plan(records, rows, output, overwrite):
             action = "变更"
         elif row["asr_status"] == "done" and core.intact(paths, row):
             action = "跳过"
+        elif row["asr_status"] == "done" and metadata.get("transcript_version"):
+            action = "本地修复"
+        elif row["asr_status"] == "done":
+            action = "旧版结果待核实"
         else:
             action = "修复"
         yield action, record
@@ -172,6 +233,22 @@ def connect(args, stop):
         include_words=True,
     )
     return Client(ep, args, stop)
+
+
+def selected_endpoint(args):
+    name = args.endpoint or os.getenv("ASR_ENDPOINT") or "amd"
+    if (
+        not args.url
+        and name.lower() == "amd"
+        and not os.getenv("ASR_AMD_BASE_URL", "").strip()
+    ):
+        return delivery.endpoint_id(asr_amd.IDENTITY)
+    ep = core.resolve_asr_endpoint(
+        endpoint=args.endpoint or (None if args.url else name),
+        url=args.url,
+        include_words=True,
+    )
+    return delivery.endpoint_id(ep.base_url)
 
 
 @contextlib.contextmanager
@@ -190,14 +267,22 @@ def session(args, stop):
             yield client
 
 
-def prepare(db, row, cache):
+def prepare(db, row, cache, scanned):
+    if core.scan_version(Path(row["video_path"]).stat()) != scanned:
+        raise ValueError("扫描后源文件已替换")
     prepared = asr_media.prepare(row, cache)
     if prepared:
-        audio, preset, seconds = prepared
+        if prepared.evidence["source_version"].rsplit(":", 1)[0] != scanned:
+            raise ValueError("准备期间源文件已替换")
+        core.check_version(Path(row["video_path"]), prepared.evidence["source_version"])
         if core.stamp(Path(row["video_path"])) != row["source_fingerprint"]:
             raise ValueError("准备期间源文件发生变化")
         db.mark_audio_done(
-            row["id"], preset=preset, audio_path=audio, duration_sec=seconds
+            row["id"],
+            preset=prepared.preset,
+            audio_path=prepared.path,
+            duration_sec=prepared.seconds,
+            media=prepared.evidence,
         )
         with db.lock:
             row = db.conn.execute(
@@ -208,7 +293,7 @@ def prepare(db, row, cache):
 
 def run_jobs(db, args, output, cache, pending, stop, failures):
     # Only the main thread communicates with M5. Keep one future ahead at most.
-    done = 0
+    done = partial_count = 0
     display = Display(len(pending))
     slots = threading.Semaphore(1)
     with (
@@ -218,11 +303,12 @@ def run_jobs(db, args, output, cache, pending, stop, failures):
     ):
         client.report = display
         client.health()
+        delivery.cleanup(db, client)
         rows = {r["video_path"]: r for r in db.all_items()}
         pending.sort(key=lambda record: not rows[record[2]]["asr_task_id"])
 
         def start(record):
-            return pool.submit(prepare, db, rows[record[2]], cache)
+            return pool.submit(prepare, db, rows[record[2]], cache, record[6])
 
         future = start(pending[0])
         for i, record in enumerate(pending):
@@ -253,6 +339,10 @@ def run_jobs(db, args, output, cache, pending, stop, failures):
                 if core.transcribe(db, client, row, output.parent, slots, m5=True):
                     done += 1
                 display.end(True)
+                notice = gap_notice(delivery.current(db, row["id"]))
+                if notice:
+                    partial_count += 1
+                    print(record[3], notice, flush=True)
                 if not args.keep_audio:
                     with db.lock:
                         saved = db.conn.execute(
@@ -260,7 +350,11 @@ def run_jobs(db, args, output, cache, pending, stop, failures):
                             (row["id"],),
                         ).fetchone()
                     audio = asr_media.cached_path(row, cache)
-                    if saved[0] == "done" and audio:
+                    if (
+                        saved[0] == "done"
+                        and audio
+                        and row["audio_version"] == core.file_version(audio)
+                    ):
                         audio.unlink()
             except (ValueError, RuntimeError, OSError) as exc:
                 with db.lock:
@@ -289,7 +383,29 @@ def run_jobs(db, args, output, cache, pending, stop, failures):
                 failures.append((record[3], message))
                 db.update(row["id"], error=message)
     display.summary()
-    return done, len(pending) - display.finished
+    return done, len(pending) - display.finished, partial_count
+
+
+def restore_local(db, args, stop, row, paths, action):
+    def restore():
+        if action == "本地修复":
+            delivery.repair(db, row, paths)
+            return True
+        endpoint = selected_endpoint(args) if args.endpoint or args.url else None
+        return delivery.resume(db, row["id"], paths, endpoint)
+
+    try:
+        return restore()
+    except delivery.MissingResponse:
+        if (
+            args.offline
+            or not row["endpoint_id"]
+            or selected_endpoint(args) != row["endpoint_id"]
+        ):
+            raise
+        with session(args, stop) as client:
+            delivery.fetch_original(db, row, client)
+        return restore()
 
 
 def execute(args, records, output, db_path):
@@ -302,10 +418,24 @@ def execute(args, records, output, db_path):
         core.stage_lock(db_path, "run"),
         contextlib.closing(core.StateDB(db_path)) as db,
     ):
-        jobs = list(plan(records, db.all_items(), output, args.overwrite))
-        blocked = {"请求冲突", "提交待核实", "已有未登记结果"}
+        jobs = list(
+            plan(records, db.all_items(), output, args.overwrite, args.verify_source)
+        )
+        blocked = {
+            "请求冲突",
+            "提交待核实",
+            "已有未登记结果",
+            "原件摘要不符",
+            "缺少原件摘要",
+            "旧版结果待核实",
+        }
         db.upsert_videos(
-            output.name, [r for action, r in jobs if action not in blocked]
+            output.name,
+            [
+                r[:6]
+                for action, r in jobs
+                if not args.offline and action in ("新增", "变更", "重做", "修复")
+            ],
         )
         pointer = last_library()
         pointer.parent.mkdir(exist_ok=True)
@@ -313,21 +443,81 @@ def execute(args, records, output, db_path):
         stop = threading.Event()
         pending = []
         failures = []
+        rows = {r["video_path"]: r for r in db.all_items()}
         remaining = done = skipped = 0
+        local_partial = skipped_partial = 0
         for action, record in jobs:
             print(action, record[3], flush=True)
             if action == "跳过":
                 skipped += 1
+                notice = gap_notice(rows[record[2]])
+                if notice:
+                    skipped_partial += 1
+                    print(record[3], notice)
             elif action in blocked:
                 failures.append((record[3], action))
             else:
-                pending.append(record)
+                if args.offline and action not in ("本地修复", "本地恢复", "恢复"):
+                    failures.append((record[3], "缺少完整本地证据，离线保留"))
+                    continue
+                row = rows[record[2]]
+                try:
+                    if action in ("本地修复", "本地恢复"):
+                        paths = db.paths(row, output.parent, True)
+                        restored = restore_local(db, args, stop, row, paths, action)
+                        if restored:
+                            done += 1
+                            notice = gap_notice(delivery.current(db, row["id"]))
+                            if notice:
+                                local_partial += 1
+                                print(record[3], notice)
+                            if action == "本地恢复" and not args.keep_audio:
+                                audio = asr_media.cached_path(row, cache)
+                                if audio and row["audio_version"] == core.file_version(
+                                    audio
+                                ):
+                                    audio.unlink()
+                            continue
+                    if (
+                        action == "恢复"
+                        and row["asr_phase"] == "writing"
+                        and not row["receipt"]
+                    ):
+                        paths = db.paths(row, output.parent, True)
+                        if core.intact(paths, row):
+                            core.finish(db, row["id"])
+                            done += 1
+                            continue
+                    if args.offline:
+                        raise ValueError("缺少完整本地证据，离线保留")
+                    if (
+                        row["asr_task_id"]
+                        and row["endpoint_id"]
+                        and selected_endpoint(args) != row["endpoint_id"]
+                    ):
+                        raise ValueError("请使用提交时的原端点")
+                    pending.append(record)
+                except (
+                    ValueError,
+                    RuntimeError,
+                    OSError,
+                    sqlite3.Error,
+                    KeyError,
+                    TypeError,
+                ) as exc:
+                    failures.append((record[3], str(exc)))
+                    db.update(row["id"], error=str(exc))
         if pending:
-            done, remaining = run_jobs(db, args, output, cache, pending, stop, failures)
+            completed, remaining, remote_partial = run_jobs(
+                db, args, output, cache, pending, stop, failures
+            )
+            done += completed
+            local_partial += remote_partial
         for name, reason in failures:
             print(f"{name}  {reason}", file=sys.stderr)
         print(
-            f"完成 {done}，跳过 {skipped}，失败或待核实 {len(failures)}，未处理 {remaining}"
+            f"完成 {done - local_partial}，部分对齐 {local_partial}，跳过 {skipped}"
+            f"（含部分对齐 {skipped_partial}），失败或待核实 {len(failures)}，未处理 {remaining}"
         )
         return 2 if failures or stop.is_set() else 0
 
@@ -339,6 +529,50 @@ def main(argv=None):
                 stream.reconfigure(encoding="utf-8")
     args = parser().parse_args(argv)
     try:
+        if args.input == "migrate":
+            if (
+                not args.task_id
+                or not args.output_dir
+                or args.overwrite
+                or args.endpoint
+                or args.url
+                or args.keep_audio
+                or args.verify_source
+            ):
+                raise ValueError(
+                    "用法 asr migrate 旧库路径 -o 独立目录 [--archive-dir 旧文件目录] [--evidence 证据.json]"
+                )
+            return delivery.migrate_archive(args, read_rows)
+        if args.evidence or args.archive_dir:
+            raise ValueError("历史证据参数仅限 migrate")
+        if args.offline and (
+            args.overwrite or args.input in ("health", "cancel", "cleanup")
+        ):
+            raise ValueError("离线模式不能重做或操作远端")
+        if args.input == "cleanup":
+            if args.dry_run or args.overwrite or not args.output_dir or args.task_id:
+                raise ValueError("用法 asr cleanup -o 输出库 [--endpoint NAME]")
+            db_path = args.output_dir.resolve() / ".asr/state.db"
+            core.check_folder(db_path.parent, args.output_dir.resolve())
+            if not delivery.safe(db_path).is_file():
+                raise ValueError("找不到任务库")
+            with (
+                core.stage_lock(db_path, "run"),
+                contextlib.closing(core.StateDB(db_path)) as db,
+            ):
+                pending = list(db.conn.execute("SELECT endpoint FROM cleanup"))
+                if not pending:
+                    return 0
+                if not any(r[0] == selected_endpoint(args) for r in pending):
+                    raise ValueError("请使用待清理任务的原端点")
+                with session(args, threading.Event()) as client:
+                    return 2 if delivery.cleanup(db, client) else 0
+        if args.verify_source and (
+            args.overwrite
+            or args.dry_run
+            or args.input in ("status", "cancel", "health")
+        ):
+            raise ValueError("--verify-source 仅用于实际扫描，不能与预览或重做合用")
         if (args.input == "cancel") != bool(args.task_id):
             raise ValueError("用法 asr cancel TASK_ID [--endpoint NAME]")
         if args.input in ("cancel", "health"):
@@ -365,6 +599,8 @@ def main(argv=None):
         )
         records = scan(source, output)
         db_path = output / ".asr/state.db"
+        core.check_folder(db_path.parent, output)
+        delivery.safe(db_path)
         print(f"输出 {output}，共 {len(records)} 个文件")
         if args.dry_run:
             for action, record in plan(

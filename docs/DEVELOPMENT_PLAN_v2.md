@@ -1,5 +1,7 @@
 # Python ASR Pipeline 重构开发计划
 
+本文保留旧版重构记录。当前项目已结项，维护范围见[现行开发计划](../DEVELOPMENT_PLAN.md)和 [PRD](../PRD.md#maintenance)。
+
 基线为 `ab4f8aa`。本计划只改造 Python Pipeline。允许破坏性变更，保留用户需要完成的工作，不维护旧版本兼容性。
 
 ## 实施记录

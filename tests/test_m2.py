@@ -93,7 +93,8 @@ class Transfer(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "8 小时"):
                         asr_media.probe("x")
                 else:
-                    self.assertEqual(asr_media.probe("x"), ("aac", 28800))
+                    info = asr_media.probe("x")
+                    self.assertEqual((info.codec, info.seconds), ("aac", 28800))
 
     @unittest.skipUnless(
         shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required"
@@ -126,11 +127,12 @@ class Transfer(unittest.TestCase):
                     "asr_task_id": None,
                     "audio_path": None,
                 }
-                out, actual, seconds = asr_media.prepare(row, root / "audio")
+                prepared = asr_media.prepare(row, root / "audio")
+                out, actual, seconds = prepared.path, prepared.preset, prepared.seconds
                 self.assertEqual(actual, mode)
                 self.assertAlmostEqual(seconds, 2, delta=0.1)
                 self.assertEqual(
-                    asr_media.probe(out)[0], codec if mode == "copy" else "flac"
+                    asr_media.probe(out).codec, codec if mode == "copy" else "flac"
                 )
                 with (
                     patch.object(asr_media, "MAX_BYTES", 1024),

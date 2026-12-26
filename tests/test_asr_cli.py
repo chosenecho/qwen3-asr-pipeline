@@ -33,15 +33,24 @@ class CommandFixture(unittest.TestCase):
         stack.enter_context(patch.object(cli.Client, "request", self.http))
         stack.enter_context(patch.object(cli.asr_media, "extract", self.encode))
         stack.enter_context(
-            patch.object(cli.asr_media, "probe", return_value=("aac", 1))
+            patch.object(
+                cli.asr_media,
+                "probe",
+                return_value=cli.asr_media.Media(
+                    {"format_name": "wav", "duration": "1"},
+                    [{"codec_name": "aac", "index": 0}],
+                    1,
+                ),
+            )
         )
 
-    def encode(self, source, cache, item, codec, seconds):
+    def encode(self, source, cache, item, codec, seconds, segmented=None):
+        self.assertIsNone(segmented)
         dest = cache / f"{item}.m4a"
         self.encodes += 1
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(b"encoded")
-        return dest, "copy", seconds
+        return dest, "copy", seconds, {}
 
     def http(self, method, url, **kwargs):
         if url == "/health":
@@ -61,9 +70,20 @@ class CommandFixture(unittest.TestCase):
                     {
                         "task_id": "saved",
                         "status": "completed",
+                        "completed_at": 1700000000,
                         "result": {
+                            "model": "Qwen3-ASR",
+                            "duration_sec": 1,
                             "text": "你好",
-                            "segments": [{"start": 0, "end": 1, "text": "你好"}],
+                            "segments": [
+                                {
+                                    "id": 0,
+                                    "start": 0,
+                                    "end": 1,
+                                    "text": "你好",
+                                    "words": [{"text": "你好", "start": 0, "end": 1}],
+                                }
+                            ],
                             "words": [{"text": "你好", "start": 0, "end": 1}],
                         },
                     }
@@ -94,9 +114,7 @@ class Command(CommandFixture):
         self.assertFalse(list((self.out / ".asr/audio").iterdir()))
         self.assertEqual(self.audio.read_bytes(), b"original")
         self.assertIn("你好", (self.out / "第一讲.1.srt").read_text(encoding="utf8"))
-        self.assertTrue(
-            json.loads((self.out / "sub/movie.json").read_bytes())["result"]["words"]
-        )
+        self.assertTrue(json.loads((self.out / "sub/movie.json").read_bytes())["words"])
         self.assertIn("done", self.call(source="status"))
         self.calls.clear()
         self.call()
@@ -104,12 +122,13 @@ class Command(CommandFixture):
         self.assertEqual(self.calls, [])
         (self.out / "sub/movie.txt").unlink()
         self.call("--keep-audio")
-        self.assertEqual(self.calls, ["POST", "GET", "DELETE"])
-        self.assertEqual(len(list((self.out / ".asr/audio").iterdir())), 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.encodes, 1)
+        self.assertFalse(list((self.out / ".asr/audio").iterdir()))
         self.audio.write_bytes(b"changed")
         self.assertIn("变更", self.call("--dry-run"))
         self.call()
-        self.assertEqual(self.calls.count("POST"), 2)
+        self.assertEqual(self.calls.count("POST"), 1)
 
     def test_resume_without_cache(self):
         movie = self.src / "a.mp4"

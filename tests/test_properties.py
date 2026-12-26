@@ -114,6 +114,18 @@ class Properties(unittest.TestCase):
             self.assertEqual(f.calls, [("GET", "known"), ("DELETE", "known")])
             self.assertTrue(raw.is_file())
 
+    def test_overwrite_cannot_drop_unresolved_request(self):
+        for failure in ("POST", "GET"):
+            with self.subTest(failure=failure), fixture() as f:
+                f.fail = failure
+                self.assertEqual(f.run(), 2)
+                before = f.row()
+                f.fail = ""
+                f.calls.clear()
+                self.assertEqual(f.run("--overwrite"), 2)
+                self.assertEqual(f.row(), before)
+                self.assertFalse(f.calls)
+
     def test_reconcile_active(self):
         for failure in ("POST", "GET", "submitting", "sync"):
             with self.subTest(failure=failure), fixture() as f:
@@ -382,7 +394,8 @@ class Lifecycle(RuleBasedStateMachine):
     @rule()
     def reset(self):
         assert self.f.run("--stage", "asr", "--status", "running,queued,done,failed", command="reset") == 0
-        self.state = "pending"
+        if self.state != "active":
+            self.state = "pending"
 
     @invariant()
     def consistent(self):

@@ -8,8 +8,30 @@ import httpx
 
 import asr_pipeline as core
 
+# Rollout gate applies only to new submissions. Recovery uses the frozen request.
+ACCEPT_PARTIAL = True
+
+
+def negotiated(health):
+    caps = health.get("capabilities")
+    return (
+        ACCEPT_PARTIAL
+        and health.get("api_version") == "5.2"
+        and isinstance(caps, dict)
+        and caps.get("partial_alignment") is True
+    )
+
+
+def task_envelope(raw, task_id):
+    """Check transport identity only. Keep raw untouched for future staging."""
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or payload.get("task_id") != task_id:
+        raise core.AsrProtocolError("响应任务 ID 不匹配")
+    return payload
+
 
 def validate_result(payload):
+    """Existing M5 writer. Offline v1 conversion has stricter requirements."""
     result = payload.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("text"), str):
         raise core.AsrProtocolError("缺少转录结果或正文")
@@ -31,7 +53,7 @@ def validate_result(payload):
                 or not 0 <= start <= end < float("inf")
             ):
                 raise core.AsrProtocolError(f"{key} 时间戳无效")
-    text = result["text"].strip()
+    text = result["text"].replace("\r\n", "\n").replace("\r", "\n")
     return text, core._build_srt(result["segments"], text), payload
 
 
@@ -40,6 +62,8 @@ class Client(core.AsrClient):
         super().__init__(endpoint, args, stop)
         self.managed = managed
         self.report = None
+        self.allow_partial_alignment = False
+        self.alignment_conflict = False
         headers = dict(endpoint.headers)
         if endpoint.api_key:
             headers["Authorization"] = "Bearer " + endpoint.api_key
@@ -111,6 +135,7 @@ class Client(core.AsrClient):
             or (self.managed and payload.get("backend") != "amd")
         ):
             raise RuntimeError("M5 Worker 尚未就绪")
+        self.allow_partial_alignment = negotiated(payload)
         return payload
 
     def submit(self, path):
@@ -118,6 +143,10 @@ class Client(core.AsrClient):
         task = created.get("task_id") if isinstance(created, dict) else None
         if not isinstance(task, str) or not task.strip() or task in (".", ".."):
             raise core.AsrProtocolError("提交响应缺少有效任务 ID")
+        self.alignment_conflict = (
+            "allow_partial_alignment" in created
+            and created["allow_partial_alignment"] is not self.allow_partial_alignment
+        )
         return task
 
     def poll(self, task_id, db, item_id):
@@ -128,14 +157,12 @@ class Client(core.AsrClient):
                 self.stop.set()
                 raise RuntimeError("等待超时，重复原命令可继续")
             raw = self.retry(lambda: self.request("GET", route, timeout=30))[1]
-            payload = json.loads(raw)
-            if not isinstance(payload, dict) or payload.get("task_id") != task_id:
-                raise core.AsrProtocolError("响应任务 ID 不匹配")
+            payload = task_envelope(raw, task_id)
             status = payload.get("status")
             if status in ("failed", "cancelled"):
                 raise core.RemoteTaskFailed(str(payload.get("error") or status))
             if status == "completed":
-                return validate_result(payload)
+                return raw
             if status not in ("queued", "decoding", "processing", "cancelling"):
                 raise core.AsrProtocolError("任务状态无效")
             progress = payload.get("progress", 0)
@@ -149,12 +176,15 @@ class Client(core.AsrClient):
 
     def upload(self, path, route):
         # HTTPX streams multipart file handles, including Content-Length for regular files.
+        fields = {"return_timestamps": "true", "include_words": "true"}
+        if self.allow_partial_alignment:
+            fields["allow_partial_alignment"] = "true"
         with path.open("rb") as audio:
             _, raw, _ = self.request(
                 "POST",
                 "/v1/asr/tasks",
                 files={"file": (path.name, audio)},
-                data={"return_timestamps": "true", "include_words": "true"},
+                data=fields,
             )
         return json.loads(raw)
 

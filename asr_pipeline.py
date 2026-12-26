@@ -68,6 +68,37 @@ def stamp(path):
     return f"{st.st_size}:{st.st_mtime_ns}"
 
 
+def scan_version(st):
+    return f"{st.st_size}:{st.st_mtime_ns}:{st.st_dev}:{st.st_ino}"
+
+
+def file_version(path):
+    """Also track in-place writes even when the modification time is restored."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Missing or unsafe media: {path}")
+    st = path.stat()
+    if os.name == "nt":
+        # st_ctime on Windows is creation time. FILE_BASIC_INFO also carries
+        # ChangeTime (the fourth LARGE_INTEGER), distinct from LastWriteTime.
+        import ctypes
+        import msvcrt
+        basic = (ctypes.c_int64 * 5)()
+        with path.open("rb") as stream:
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+            if not ctypes.windll.kernel32.GetFileInformationByHandleEx(
+                    handle, 0, ctypes.byref(basic), ctypes.sizeof(basic)):
+                raise ctypes.WinError()
+            changed = basic[3]
+    else:
+        changed = st.st_ctime_ns
+    return f"{scan_version(st)}:{changed}"
+
+
+def check_version(path, expected):
+    if expected and file_version(path) != expected:
+        raise ValueError(f"文件版本已变化，保留原任务并停止关联: {path}")
+
+
 def slot(group, relative):
     path = Path(group) / relative
     if (not Path(group).name or not Path(relative).name or Path(group).anchor or Path(relative).anchor or ".." in path.parts
@@ -121,7 +152,7 @@ def write_transcript(paths, text, subtitle, payload):
             os.replace(tmp, dest)
 
 
-SCHEMA = """
+SCHEMA_V2 = """
 CREATE TABLE media_items(
     id INTEGER PRIMARY KEY, source_group TEXT NOT NULL, video_id TEXT NOT NULL, title TEXT,
     video_path TEXT UNIQUE NOT NULL, video_rel_path TEXT NOT NULL, slot TEXT UNIQUE,
@@ -138,8 +169,86 @@ CREATE UNIQUE INDEX json_owner ON media_items(json_path);
 PRAGMA user_version=2;
 PRAGMA application_id=1095979570;
 """
-CLEAR = dict(asr_status="pending", asr_task_id=None, asr_fingerprint=None, asr_phase=None,
-             digests=None, progress=0, error=None)
+MEDIA_FIELDS = {
+    "source_sha256": "TEXT", "source_version": "TEXT", "source_duration_ms": "INTEGER",
+    "audio_stream_index": "INTEGER", "time_mapping": "TEXT",
+    "audio_sha256": "TEXT", "audio_version": "TEXT",
+}
+# Metadata of the last committed output must survive preparation of a replacement.
+V3_FIELDS = {**MEDIA_FIELDS, "transcript_id": "TEXT", "transcript_version": "TEXT",
+             "published": "TEXT"}
+UPGRADE = [f"ALTER TABLE media_items ADD COLUMN {name} {kind}" for name, kind in V3_FIELDS.items()]
+SCHEMA_V3 = SCHEMA_V2 + ";".join(UPGRADE) + ";PRAGMA user_version=3;"
+DELIVERY = [
+    "ALTER TABLE media_items ADD COLUMN endpoint_id TEXT",
+    "ALTER TABLE media_items ADD COLUMN receipt TEXT",
+    "ALTER TABLE media_items ADD COLUMN writing TEXT",
+    "CREATE TABLE cleanup(endpoint TEXT, task TEXT, item INTEGER NOT NULL, document TEXT NOT NULL, "
+    "PRIMARY KEY(endpoint,task))",
+]
+SCHEMA_V4 = SCHEMA_V3 + ";".join(DELIVERY) + ";PRAGMA user_version=4;"
+ALIGNMENT = [
+    f"ALTER TABLE media_items ADD COLUMN {key} INTEGER NOT NULL DEFAULT 0 CHECK({key} IN (0,1))"
+    for key in ("allow_partial_alignment", "alignment_conflict")
+]
+SCHEMA = SCHEMA_V4 + ";".join(ALIGNMENT) + ";PRAGMA user_version=5;"
+
+
+def schema_objects(conn):
+    return {(kind, name): " ".join(sql.split()) for kind, name, sql in conn.execute(
+        "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")}
+
+
+def validate_schema(conn):
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (2, 3, 4, 5) or conn.execute("PRAGMA application_id").fetchone()[0] != 1095979570:
+        raise ValueError("Unknown pipeline database")
+    with contextlib.closing(sqlite3.connect(":memory:")) as reference:
+        reference.executescript({2: SCHEMA_V2, 3: SCHEMA_V3, 4: SCHEMA_V4, 5: SCHEMA}[version])
+        if schema_objects(conn) != schema_objects(reference):
+            raise ValueError("Unexpected pipeline table or indexes")
+    return version
+
+
+def read_database(path):
+    # A non-empty WAL needs a shared-memory index. Never create one for preview.
+    wal = Path(str(path) + "-wal")
+    query = "?mode=ro&immutable=1"
+    if wal.exists() and wal.stat().st_size:
+        if not Path(str(path) + "-shm").is_file():
+            raise ValueError("任务库 WAL 尚未恢复，无法安全预览")
+        query = "?mode=ro"
+    return sqlite3.connect(path.resolve().as_uri() + query, uri=True)
+
+
+def migrate(conn, path, version):
+    # Caller holds BEGIN IMMEDIATE. A second reader backs up the committed WAL
+    # snapshot without trying to back up its own write transaction.
+    backup = path.with_name(f"{path.name}.v{version}-{uuid.uuid4().hex}.bak")
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro", uri=True)) as src, \
+            contextlib.closing(sqlite3.connect(backup)) as dest:
+        src.backup(dest)
+        if dest.execute("PRAGMA integrity_check").fetchone()[0] != "ok" or validate_schema(dest) != version:
+            raise ValueError("Invalid migration backup")
+    for statement in (UPGRADE if version == 2 else []) + (DELIVERY if version < 4 else []) + ALIGNMENT:
+        conn.execute(statement)
+    conn.execute("PRAGMA user_version=5")
+    for row in conn.execute("SELECT * FROM media_items WHERE asr_status='done' AND published IS NULL"):
+        conn.execute("UPDATE media_items SET published=? WHERE id=?", (publication(row), row["id"]))
+    validate_schema(conn)
+
+
+def publication(row):
+    keys = (*MEDIA_FIELDS, "source_fingerprint", "audio_fingerprint", "asr_fingerprint",
+            "txt_path", "srt_path", "json_path", "digests", "transcript_id", "transcript_version",
+            "receipt", "endpoint_id", "allow_partial_alignment", "alignment_conflict")
+    values = dict(row)
+    return json.dumps({key: values.get(key) for key in keys}, ensure_ascii=False)
+
+
+CLEAR = dict(allow_partial_alignment=0, alignment_conflict=0, asr_status="pending", asr_task_id=None, asr_fingerprint=None, asr_phase=None,
+             receipt=None, endpoint_id=None, writing=None,
+             digests=None, progress=0, error=None, transcript_id=None, transcript_version=None)
 
 
 IDLE_ASR = """asr_status <> 'running' AND asr_task_id IS NULL
@@ -147,13 +256,24 @@ IDLE_ASR = """asr_status <> 'running' AND asr_task_id IS NULL
 
 
 class StateDB:
-    def __init__(self, db_path):
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = c = sqlite3.connect(db_path, timeout=30, check_same_thread=False)
+    def __init__(self, db_path, *, readonly=False):
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = Path(str(db_path) + suffix)
+            if (candidate.is_symlink() or candidate.is_junction()
+                    or (candidate.exists() and (not candidate.is_file() or candidate.stat().st_nlink != 1))):
+                raise ValueError("Unsafe database path")
+        self.path = db_path.resolve()
+        if not readonly:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = c = read_database(db_path) if readonly else sqlite3.connect(
+            db_path, timeout=30, check_same_thread=False)
         self.lock = threading.RLock()
         self.checked = set()
         c.row_factory = sqlite3.Row
         try:
+            if readonly:
+                validate_schema(c)
+                return
             with c:
                 c.execute("BEGIN IMMEDIATE")
                 app = c.execute("PRAGMA application_id").fetchone()[0]
@@ -163,14 +283,11 @@ class StateDB:
                     for sql in SCHEMA.split(";"):
                         if sql.strip():
                             c.execute(sql)
-                elif ((app, version, tables) != (1095979570, 2, {"media_items"})
-                      or not {"txt_owner", "srt_owner", "json_owner", "by_group"} <=
-                      {r[1] for r in c.execute("PRAGMA index_list(media_items)")}):
-                    raise ValueError("Expected a new pipeline v2 database")
-            c.execute("PRAGMA journal_mode=WAL")
-            # Match the original WAL durability policy. Commits survive a process
-            # crash, although a power loss can lose the last transactions.
-            c.execute("PRAGMA synchronous=NORMAL")
+                elif validate_schema(c) != 5:
+                    migrate(c, db_path, version)
+            if c.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() != "wal":
+                raise ValueError("Database requires WAL support")
+            c.execute("PRAGMA synchronous=FULL")
         except BaseException:
             c.close()
             raise
@@ -202,7 +319,11 @@ class StateDB:
                     VALUES (?,?,?,?,?,?,?) ON CONFLICT(video_path) DO UPDATE SET
                     source_fingerprint=excluded.source_fingerprint, audio_status='pending',
                     asr_status='pending', asr_phase=NULL, asr_task_id=NULL, asr_fingerprint=NULL,
-                    audio_fingerprint=NULL, digests=NULL, error=NULL
+                    audio_fingerprint=NULL, digests=NULL, error=NULL, transcript_id=NULL,
+                    transcript_version=NULL, source_sha256=NULL, source_version=NULL,
+                    allow_partial_alignment=0, alignment_conflict=0,
+                    source_duration_ms=NULL, audio_stream_index=NULL, time_mapping=NULL,
+                    audio_sha256=NULL, audio_version=NULL, endpoint_id=NULL, receipt=NULL, writing=NULL
                     WHERE source_fingerprint<>excluded.source_fingerprint AND slot=excluded.slot
                     AND {IDLE_ASR}""",
                           (group, vid, title, path, rel, key, source))
@@ -213,9 +334,15 @@ class StateDB:
                     c.execute(f"""UPDATE media_items SET audio_status='pending'
                                   WHERE video_path=? AND {IDLE_ASR}""", (path,))
 
-    def mark_audio_done(self, item, *, preset, audio_path, duration_sec, **_):
-        self.update(item, **CLEAR, audio_path=str(audio_path), audio_preset=preset, audio_status="done",
-                    duration_sec=duration_sec, audio_fingerprint=stamp(audio_path))
+    def mark_audio_done(self, item, *, preset, audio_path, duration_sec, media=None, **_):
+        fields = dict.fromkeys(MEDIA_FIELDS) if media is None else media
+        with self.lock, self.conn:
+            row = self.conn.execute("SELECT * FROM media_items WHERE id=?", (item,)).fetchone()
+            if (row["asr_task_id"] or row["asr_status"] == "running"
+                    or row["asr_phase"] in ("submitting", "submission_unknown")):
+                raise ValueError("Cannot replace audio for an active request")
+            self.update(item, **CLEAR, **fields, audio_path=str(audio_path), audio_preset=preset,
+                        audio_status="done", duration_sec=duration_sec, audio_fingerprint=stamp(audio_path))
 
     def paths(self, row, root, save_json):
         paths = build_output_paths(root, row["source_group"], row["video_rel_path"], save_json)
@@ -302,7 +429,8 @@ def cmd_extract(args):
             target = target_for(row["video_rel_path"])
             with db.lock, db.conn:
                 updated = db.conn.execute(f"""UPDATE media_items SET audio_status='running', asr_status='pending',
-                    asr_task_id=NULL, asr_phase=NULL, digests=NULL, asr_fingerprint=NULL, error=NULL
+                    asr_task_id=NULL, asr_phase=NULL, digests=NULL, asr_fingerprint=NULL, error=NULL,
+                    allow_partial_alignment=0, alignment_conflict=0
                     WHERE id=? AND audio_status='pending' AND {IDLE_ASR}""",
                     (row["id"],))
                 if not updated.rowcount:
@@ -640,6 +768,20 @@ def request_fingerprint(row, audio, ep, args, *, submitted=False):
     identity = [row["source_fingerprint"], row["audio_fingerprint"], str(audio),
                 row["audio_fingerprint"] if submitted else stamp(audio),
                 ep.base_url, args.language, ep.include_words]
+    if "allow_partial_alignment" in row.keys() and row["allow_partial_alignment"]:
+        identity.append("allow_partial_alignment=true")
+    if row["source_sha256"]:
+        identity.extend([row["source_sha256"], row["audio_stream_index"], row["audio_sha256"]])
+    if row["time_mapping"]:
+        mapping = json.loads(row["time_mapping"])
+        if not isinstance(mapping, dict):
+            raise ValueError("时间映射无效")
+        if mapping.get("method") == "piecewise_pts" or "binding_sha256" in mapping:
+            import asr_piecewise
+            asr_piecewise.validate(mapping, row)
+            if not submitted:
+                asr_piecewise.require_enabled()
+            identity.append(row["time_mapping"])
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
@@ -702,18 +844,35 @@ def transcribe(db, client, row, root, slots, *, m5=False):
     a, ep, item = client.args, client.ep, row["id"]
     audio = Path(row["audio_path"])
     paths = db.paths(row, root, a.save_json or bool(row["json_path"]))
-    task = None if a.overwrite else row["asr_task_id"]
+    task = row["asr_task_id"]
+    if m5:
+        import asr_delivery
+        endpoint = asr_delivery.endpoint_id(ep.base_url)
+        if task and row["endpoint_id"] not in (None,endpoint):
+            raise ValueError("Original endpoint required")
+    if a.overwrite and (task or row["asr_status"] == "running"
+                        or row["asr_phase"] in ("submitting", "submission_unknown")):
+        raise ValueError("Cannot overwrite an active or unconfirmed ASR request")
     # M5 can resume a known task without the local upload cache.
     submitted = m5 and bool(task)
+    if row["asr_phase"] == "upload_conflict":
+        raise ValueError("上传期间文件变化，需核实原任务")
+    if m5:
+        check_version(Path(row["video_path"]), row["source_version"])
+        if not submitted:
+            check_version(audio, row["audio_version"])
     if not submitted and (not audio.is_file() or not audio.stat().st_size or
                           (row["audio_fingerprint"] and stamp(audio) != row["audio_fingerprint"])):
         raise ValueError(f"Missing or changed audio: {audio}; run extract")
+    if not submitted:
+        opt_in = m5 and getattr(client, "allow_partial_alignment", False) is True
+        row = dict(row, allow_partial_alignment=int(opt_in), alignment_conflict=0)
     fp = request_fingerprint(row, audio, ep, a, submitted=submitted)
     if not a.overwrite:
         if task and fp != row["asr_fingerprint"]:
-            raise ValueError("Active request changed; verify before using --overwrite")
+            raise ValueError("Active request changed; verify the original request")
         if not task and row["asr_phase"] in ("submitting", "submission_unknown"):
-            raise ValueError("Unknown submission outcome; verify before reset or overwrite")
+            raise ValueError("Unknown submission outcome; verify the remote task")
         if not row["txt_path"] and not row["asr_fingerprint"] and any(p.exists() for p in paths.values()):
             if all(p.is_file() and not p.is_symlink() for p in paths.values()):
                 return False
@@ -730,19 +889,33 @@ def transcribe(db, client, row, root, slots, *, m5=False):
                 return True
     if client.stop.is_set():
         return False
+    claimed = None
     try:
         if not task:
             submit = async_mode(row, a, ep)
             with db.lock, db.conn:
                 claimed = db.conn.execute("""UPDATE media_items SET asr_status='running',asr_phase=?,
                     asr_fingerprint=?, asr_task_id=NULL,error=NULL,digests=NULL,progress=0,
+                    transcript_id=NULL,transcript_version=NULL,endpoint_id=?,receipt=NULL,writing=NULL,
+                    allow_partial_alignment=?,alignment_conflict=0,
                     txt_path=?,srt_path=?,json_path=? WHERE id=? AND audio_status='done'
-                    AND audio_fingerprint IS ? AND source_fingerprint IS ?""",
-                    ("submitting" if submit else "sync", fp, str(paths["txt"]), str(paths["srt"]),
-                     str(paths["json"]) if "json" in paths else None, item, row["audio_fingerprint"], row["source_fingerprint"]))
+                    AND audio_fingerprint IS ? AND source_fingerprint IS ?
+                    AND source_version IS ? AND audio_version IS ? AND time_mapping IS ?
+                    AND asr_task_id IS NULL AND asr_phase IS ? AND asr_status IS ?""",
+                    ("submitting" if submit else "sync", fp, endpoint if m5 else None, row["allow_partial_alignment"], str(paths["txt"]), str(paths["srt"]),
+                     str(paths["json"]) if "json" in paths else None, item, row["audio_fingerprint"],
+                     row["source_fingerprint"], row["source_version"], row["audio_version"], row["time_mapping"],
+                     row["asr_phase"], row["asr_status"]))
                 if not claimed.rowcount:
                     raise ValueError("Audio changed during selection")
             if submit:
+                if m5:
+                    try:
+                        check_version(Path(row["video_path"]), row["source_version"])
+                        check_version(audio, row["audio_version"])
+                    except (ValueError, OSError):
+                        db.update(item, asr_phase=None)
+                        raise
                 try:
                     task = client.submit(audio)
                 except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
@@ -760,21 +933,46 @@ def transcribe(db, client, row, root, slots, *, m5=False):
                             db.update(item, asr_phase=None)
                         raise
         if task:
-            db.update(item, asr_task_id=task, asr_phase="polling", asr_status="running")
+            if m5 and not submitted:
+                try:
+                    check_version(Path(row["video_path"]), row["source_version"])
+                    check_version(audio, row["audio_version"])
+                except (ValueError, OSError):
+                    db.update(item, asr_task_id=task, asr_phase="upload_conflict", asr_status="running")
+                    raise
+            conflict = (row["alignment_conflict"] if submitted else
+                        int(m5 and getattr(client, "alignment_conflict", False) is True))
+            db.update(item, asr_task_id=task, asr_phase="writing" if m5 and row["asr_phase"]=="writing" else "polling", asr_status="running",
+                      endpoint_id=endpoint if m5 else None, alignment_conflict=conflict)
         with slots:
             if client.stop.is_set():
                 return False
             result = client.poll(task, db, item) if task else client.sync(audio)
-            if m5 and stamp(Path(row["video_path"])) != row["source_fingerprint"]:
-                raise ValueError("Source changed during transcription")
+            if m5:
+                if row["asr_phase"]=="writing" and not row["receipt"]:
+                    from asr_m5 import validate_result
+                    legacy = contents(paths,*validate_result(json.loads(result)))
+                    expected = json.loads(row["digests"])
+                    if any(asr_delivery.digest(data)!=expected[k] for k,data in legacy.items()):
+                        raise ValueError("旧版响应无法还原原交付摘要，请核实")
+                    for k,data in legacy.items():
+                        asr_delivery.atomic(paths[k],data)
+                    if not intact(paths,row):
+                        raise ValueError("旧版交付不完整")
+                    finish(db,item)
+                    return True
+                asr_delivery.receive(db, item, result)
+                if not asr_delivery.resume(db, item, paths, endpoint):
+                    raise ValueError("缺少完整暂存响应")
+                if not a.keep_remote_task:
+                    asr_delivery.cleanup(db, client, item)
+                return True
             if request_fingerprint(row, audio, ep, a, submitted=submitted) != fp:
                 raise ValueError("Audio changed during request")
             hashes = {k: hashlib.sha256(v).hexdigest() for k, v in contents(paths, *result).items()}
             db.update(item, asr_phase="writing", digests=json.dumps(hashes),
                       json_path=str(paths["json"]) if "json" in paths else None)
             write_transcript(paths, *result)
-            if m5 and not intact(paths, {"digests": json.dumps(hashes)}):
-                raise ValueError("Output verification failed")
             finish(db, item)
         if task and not a.keep_remote_task:
             client.delete(task)
@@ -784,7 +982,7 @@ def transcribe(db, client, row, root, slots, *, m5=False):
             db.update(item, asr_status="failed", asr_task_id=None, asr_phase=None, error=str(exc))
         elif task:
             db.update(item, error=str(exc))
-        else:
+        elif claimed is not None and claimed.rowcount:
             with db.lock, db.conn:
                 db.conn.execute("""UPDATE media_items SET asr_status='failed',error=?,
                     asr_phase=CASE WHEN asr_phase='submitting' THEN 'submission_unknown' ELSE asr_phase END
@@ -793,7 +991,10 @@ def transcribe(db, client, row, root, slots, *, m5=False):
 
 
 def finish(db, item):
-    db.update(item, asr_status="done", asr_task_id=None, asr_phase=None, error=None, progress=100)
+    with db.lock, db.conn:
+        row = db.conn.execute("SELECT * FROM media_items WHERE id=?", (item,)).fetchone()
+        db.update(item, asr_status="done", asr_task_id=None, asr_phase=None, error=None, progress=100,
+                  published=publication(row))
 
 
 def cmd_transcribe(a):
@@ -854,14 +1055,30 @@ def reconcile(db, a):
             paths.pop("json")
         video = Path(r["video_path"])
         audio = Path(r["audio_path"] or "")
-        if (video.is_file() and stamp(video) != r["source_fingerprint"]) or (
-                r["audio_status"] == "done" and (not audio.is_file() or not audio.stat().st_size
-                or (r["audio_fingerprint"] and stamp(audio) != r["audio_fingerprint"]))):
-            fields = dict(CLEAR, audio_status="pending", audio_fingerprint=None)
+        meta = dict(r)
+        if meta.get("receipt") or meta.get("transcript_version"):
+            # Only the library CLI understands registered receipts and group transactions.
+            if r["asr_status"]!="done" or not intact(paths,r):
+                print("conflict", r["id"], "use asr --offline to recover this delivery")
+                conflicts+=1
+            continue
+        source_changed = video.is_file() and (
+            stamp(video) != r["source_fingerprint"] or
+            (meta.get("source_version") and file_version(video) != r["source_version"]))
+        invalid_audio = r["audio_status"] == "done" and (
+            not audio.is_file() or not audio.stat().st_size
+            or (r["audio_fingerprint"] and stamp(audio) != r["audio_fingerprint"]))
+        # M5 intentionally discards the upload cache after verified delivery.
+        if invalid_audio and not source_changed and meta.get("published") and meta.get("source_sha256"):
+            if r["asr_status"] == "done" and intact(paths, r):
+                continue
+        if source_changed or invalid_audio:
+            fields = dict(CLEAR, **dict.fromkeys(MEDIA_FIELDS), audio_status="pending", audio_fingerprint=None)
         elif r["digests"] and intact(paths, r):
             if r["asr_status"] == "done":
                 continue
-            fields = dict(asr_status="done", asr_phase=None, asr_task_id=None, error=None, progress=100)
+            fields = dict(asr_status="done", asr_phase=None, asr_task_id=None, error=None, progress=100,
+                          published=publication(r))
         elif r["asr_status"] == "done":
             fields = CLEAR
         else:
@@ -893,7 +1110,8 @@ def reconcile(db, a):
 
 
 def manage(a):
-    with contextlib.closing(StateDB(Path(a.db))) as db:
+    readonly = a.command in ("status", "list") or (a.command == "reconcile" and not a.apply)
+    with contextlib.closing(StateDB(Path(a.db), readonly=readonly)) as db:
         if a.command == "reconcile":
             return reconcile(db, a)
         params = [a.group] if a.group else []
@@ -901,10 +1119,12 @@ def manage(a):
         if a.command == "reset":
             fields = dict(CLEAR)
             if a.stage == "audio":
-                fields.update(audio_status="pending", audio_fingerprint=None)
+                fields.update(audio_status="pending", audio_fingerprint=None, audio_version=None,
+                              audio_sha256=None, time_mapping=None)
             status = a.status.split(",")
             sql = "UPDATE media_items SET " + ",".join(k+"=?" for k in fields) + where
-            sql += f" AND {a.stage}_status IN ({','.join('?' for _ in status)})"
+            sql += f" AND {a.stage}_status IN ({','.join('?' for _ in status)}) AND {IDLE_ASR}"
+            sql += " AND receipt IS NULL AND writing IS NULL AND NOT EXISTS (SELECT 1 FROM cleanup WHERE item=media_items.id)"
             with db.conn:
                 print("Reset", db.conn.execute(sql, (*fields.values(), *params, *status)).rowcount)
             return 0
@@ -929,7 +1149,11 @@ def stage_lock(db, stage):
     """One writer per stage, released by the OS even on process death."""
     path = Path(db).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_name(path.name + "." + stage + ".lock").open("a+b") as handle:
+    lock_path = path.with_name(path.name + "." + stage + ".lock")
+    if (lock_path.is_symlink() or lock_path.resolve() != lock_path
+            or (lock_path.exists() and lock_path.stat().st_nlink != 1)):
+        raise ValueError("Unsafe stage lock")
+    with lock_path.open("a+b") as handle:
         try:
             if os.name == "nt":
                 import msvcrt

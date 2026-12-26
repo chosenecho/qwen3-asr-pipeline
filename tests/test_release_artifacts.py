@@ -62,6 +62,11 @@ class ReleaseTests(unittest.TestCase):
         db = p.StateDB(self.db)
         try:
             db.upsert_videos("lectures", [("v1", "Title", "/secret/local/video.mp4", "video.mp4", 10, 1.0)])
+            db.update(1, published='{"audio_path":"/secret/cache"}', time_mapping='{"offset_sec":"5"}',
+                      audio_sha256="private", source_sha256="private", source_version="host",
+                      transcript_id="private", endpoint_id="private",receipt="private",writing="private")
+            with db.conn:
+                db.conn.execute("INSERT INTO cleanup VALUES ('private','private',1,'private')")
         finally:
             db.close()
         out_db = self.root / "public.db"
@@ -71,6 +76,12 @@ class ReleaseTests(unittest.TestCase):
             row = conn.execute("SELECT video_path, video_rel_path FROM media_items").fetchone()
             self.assertEqual(row[0], "1/video.mp4")
             self.assertEqual(row[1], "video.mp4")
+            extra = conn.execute("SELECT published,time_mapping,audio_sha256,source_sha256,"
+                                 "source_version,transcript_id,endpoint_id,receipt,writing FROM media_items").fetchone()
+            self.assertEqual(extra, (None,) * 9)
+            self.assertIsNone(conn.execute(
+                "SELECT name FROM sqlite_master WHERE name='cleanup'"
+            ).fetchone())
         finally:
             conn.close()
 

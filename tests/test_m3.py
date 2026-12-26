@@ -2,6 +2,7 @@ import io
 import itertools
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import test_asr_cli
@@ -81,7 +82,14 @@ class Recovery(test_asr_cli.CommandFixture):
                     {
                         "task_id": "saved",
                         "status": "completed",
-                        "result": {"text": "", "segments": [], "words": []},
+                        "completed_at": 1700000000,
+                        "result": {
+                            "model": "Qwen3-ASR",
+                            "duration_sec": 1,
+                            "text": "",
+                            "segments": [],
+                            "words": [],
+                        },
                     },
                 ),
             ]
@@ -118,16 +126,6 @@ class Recovery(test_asr_cli.CommandFixture):
             {"task_id": "other", "status": "failed"},
             {"task_id": "saved", "status": "unknown"},
             {"task_id": "saved", "status": "processing", "progress": 2},
-            {"task_id": "saved", "status": "completed", "result": {"text": "partial"}},
-            {
-                "task_id": "saved",
-                "status": "completed",
-                "result": {
-                    "text": "x",
-                    "segments": [{"text": "x", "start": 0, "end": 1}],
-                    "words": [{"text": "x", "start": 1, "end": 0}],
-                },
-            },
         ]
         responses = []
         for payload in bad:
@@ -146,7 +144,7 @@ class Recovery(test_asr_cli.CommandFixture):
         replace = os.replace
 
         def fail(src, dest):
-            if str(dest).endswith(".srt"):
+            if str(dest).endswith(".srt") and Path(dest).parent == self.out:
                 raise OSError("disk full")
             return replace(src, dest)
 
@@ -155,13 +153,15 @@ class Recovery(test_asr_cli.CommandFixture):
         self.assertIn("writing", self.call(source="status"))
         self.assertFalse(list(self.out.glob("*.tmp")))
         self.call()
-        self.assertEqual(self.calls, ["POST", "GET", "GET", "DELETE"])
+        self.assertEqual(self.calls, ["POST", "GET"])
         self.assertIn("跳过", self.call("--dry-run"))
 
     def test_exit_after_files_written(self):
-        with patch.object(core, "finish", side_effect=KeyboardInterrupt):
+        with patch("asr_delivery._commit", side_effect=KeyboardInterrupt):
             self.call(code=130)
         self.call()
+        self.assertEqual(self.calls, ["POST", "GET"])
+        self.call("-o", str(self.out), source="cleanup")
         self.assertEqual(self.calls, ["POST", "GET", "DELETE"])
 
     def test_one_failure_does_not_stop_batch(self):

@@ -195,7 +195,14 @@ class ManagedTests(unittest.TestCase):
             {
                 "task_id": "saved",
                 "status": "completed",
-                "result": {"text": "", "segments": [], "words": []},
+                "completed_at": 1700000000,
+                "result": {
+                    "model": "Qwen3-ASR",
+                    "duration_sec": 1,
+                    "text": "",
+                    "segments": [],
+                    "words": [],
+                },
             },
         ]
         with self.session() as client:
