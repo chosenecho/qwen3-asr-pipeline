@@ -155,3 +155,9 @@ uv run --locked python benchmarks/history.py
 ```
 
 See the [current development plan](DEVELOPMENT_PLAN.md) for upcoming work. The [archived v2 plan](docs/DEVELOPMENT_PLAN_v2.md), [defect register](docs/defects.md) and [performance report](docs/results.md) document the v2 workloads, evidence and limitations.
+
+## Modal 异步端点和单文件接收
+
+服务端使用 `deploy.modal_jobs` 时，设置 `ASR_MODAL_BASE_URL`、`ASR_MODAL_API_KEY`、`ASR_MODAL_KEY` 和 `ASR_MODAL_SECRET` 后运行 `asr 文件 -o 输出目录 --endpoint modal`。CLI 仅在服务声明 `chunk_upload_v1` 时分块传输，校验整件摘要和回执标识。此协议使用严格对齐，仍经正常转录转换、校验、交付与恢复流程。
+
+为每个输入指定独立输出目录。命令成功后，调用 `asr_delivery.read_single(output, source)` 取得文件名到原始字节的映射。接口检查输入版本、唯一归属及已提交的整组文件，失败时不得从目录猜测成品。私有任务库不属于交付物。

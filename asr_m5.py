@@ -1,6 +1,9 @@
 """M5-only HTTP transport. One connection pool for the whole CLI invocation."""
 
+import hashlib
 import json
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 import time
 from urllib.parse import quote
 
@@ -62,6 +65,7 @@ class Client(core.AsrClient):
         super().__init__(endpoint, args, stop)
         self.managed = managed
         self.report = None
+        self.chunk_upload = False
         self.allow_partial_alignment = False
         self.alignment_conflict = False
         headers = dict(endpoint.headers)
@@ -136,6 +140,10 @@ class Client(core.AsrClient):
         ):
             raise RuntimeError("M5 Worker 尚未就绪")
         self.allow_partial_alignment = negotiated(payload)
+        caps = payload.get("capabilities")
+        self.chunk_upload = (
+            isinstance(caps, dict) and caps.get("chunk_upload_v1") is True
+        )
         return payload
 
     def submit(self, path):
@@ -174,7 +182,40 @@ class Client(core.AsrClient):
             self.wait(self.args.poll_interval)
         raise RuntimeError("已暂停，远程任务保留")
 
+    def upload_chunks(self, path):
+        # Per-request namespace: repeated audio and concurrent jobs never share cleanup.
+        upload = uuid.uuid4().hex
+        whole = hashlib.sha256()
+        digests = []
+
+        def put(block):
+            digest = hashlib.sha256(block).hexdigest()
+            self.retry(
+                lambda: self.request("PUT", f"/parts/{upload}/{digest}", content=block)
+            )
+            return digest
+
+        with path.open("rb") as audio, ThreadPoolExecutor(3) as pool:
+            while True:
+                blocks = [audio.read(1048576) for _ in range(3)]
+                if not blocks[0]:
+                    break
+                for block in blocks:
+                    whole.update(block)
+                digests.extend(pool.map(put, filter(None, blocks)))
+        _, raw, _ = self.request(
+            "POST",
+            f"/assemble/{upload}",
+            params={"suffix": path.suffix.lower(), "sha256": whole.hexdigest()},
+            json=digests,
+        )
+        return task_envelope(raw, upload)
+
     def upload(self, path, route):
+        if self.chunk_upload:
+            if self.allow_partial_alignment:
+                raise core.AsrProtocolError("分块上传 v1 仅支持严格对齐")
+            return self.upload_chunks(path)
         # HTTPX streams multipart file handles, including Content-Length for regular files.
         fields = {"return_timestamps": "true", "include_words": "true"}
         if self.allow_partial_alignment:

@@ -1,5 +1,6 @@
 """Recoverable M5 receipts and publication. All writers hold the library run lock."""
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -491,6 +492,25 @@ def read_published(db, item, paths):
     if current(db, item)["published"] != row["published"]:
         raise ValueError("读取期间发布版本已改变")
     return data
+
+
+def read_single(output, source):
+    """Return {filename: original bytes} for one completed single-input CLI library."""
+    output = Path(output).resolve(strict=True)
+    db_path = safe(output / ".asr/state.db")
+    if not db_path.is_file():
+        raise ValueError("找不到任务库")
+    with core.stage_lock(db_path, "run"), closing(core.StateDB(db_path)) as db:
+        rows = db.conn.execute("SELECT * FROM media_items LIMIT 2").fetchall()
+        if len(rows) != 1 or Path(rows[0]["video_path"]) != Path(source).resolve(
+            strict=True
+        ):
+            raise ValueError("需要与输入匹配的单文件输出库")
+        row = rows[0]
+        core.check_version(Path(row["video_path"]), row["source_version"])
+        paths = db.paths(row, output.parent, True)
+        data = read_published(db, row["id"], paths)
+        return {paths[k].name: value for k, value in data.items()}
 
 
 def cleanup(db, client, item=None):

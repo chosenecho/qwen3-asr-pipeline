@@ -36,6 +36,19 @@ class Delivery(test_asr_cli.CommandFixture):
             / "response"
         )
 
+    def test_read_single(self):
+        self.call()
+        source = self.row()["video_path"]
+        self.assertEqual(
+            delivery.read_single(self.out, source),
+            {p.name: p.read_bytes() for p in self.paths.values()},
+        )
+        with self.assertRaises(ValueError):
+            delivery.read_single(self.out, self.db)
+        self.paths["json"].write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            delivery.read_single(self.out, source)
+
     def test_local_only_repair(self):
         self.call()
         expected = self.row()

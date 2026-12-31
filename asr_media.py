@@ -142,7 +142,8 @@ def frame_clock(path, track, profile=None):
         "a:0",
         "-show_frames",
         "-show_entries",
-        "frame=pts,pts_time,nb_samples",
+        # FFprobe 4.x exposes AVFrame PTS as pkt_pts. Unknown fields are omitted.
+        "frame=pts,pts_time,pkt_pts,pkt_pts_time,nb_samples",
         "-of",
         "csv=p=0",
         str(path),
@@ -171,7 +172,7 @@ def frame_clock(path, track, profile=None):
                 if not line.strip():
                     continue
                 fields = line.split(b",")
-                if len(fields) < 3:
+                if len(fields) != 3:
                     raise ValueError("无法读取音频帧时间")
                 pts, size = int(fields[0]), int(fields[2])
                 if size <= 0:
