@@ -34,7 +34,7 @@ asr "D:\访谈.wav" -o "D:\访谈结果" --endpoint studio
 
 首次准备会流式读取原件计算 SHA-256，并记录选轨、上传文件身份和时间映射。对至少 256 MiB 的文件，摘要计算期间约每 2 秒向标准错误输出一次已读字节数和比例，短于 2 秒时可能没有进度行。含独立时间戳的容器还会检查音频帧。
 
-**分段映射默认启用。** 仅在[限定的单音轨 MP4](docs/TRANSCRIPT_CONTRACT.md#piecewise-pts)上，核实 AAC LC 双声道 48 kHz、零起点、已验证的跳变模式、原样复制和任务时钟后，按区间换算原媒体时间。普通同轴和固定偏移路径保持不变。未知跳变、漂移或证据不全时暂停该文件，不补静音。TXT 和 SRT 从同一份 JSON 派生。
+**分段映射默认启用。** 支持[直传 M4A 的单次正向间隙](docs/TRANSCRIPT_CONTRACT.md#single-gap)和[限定的单音轨 MP4](docs/TRANSCRIPT_CONTRACT.md#piecewise-pts)。后者核实 AAC LC 双声道 48 kHz、零起点、已验证的跳变模式、原样复制和任务时钟后，按区间换算原媒体时间。普通同轴和固定偏移路径保持不变。未知跳变、漂移或证据不全时暂停该文件，不补静音。TXT 和 SRT 从同一份 JSON 派生。
 
 **局部降级默认按能力协商。** 新任务遇到明确声明支持的 M5 5.2，CLI 自动申请局部降级，无需额外参数。旧服务或缺少能力声明时保持严格请求。完整对齐和静音都交付 [Transcript 1.0.0](docs/TRANSCRIPT_CONTRACT.md)。只有已协商且实际发生缺口时才交付 2.0.0。已提交任务沿用原请求和映射，升级不会重新识别已有结果。
 
@@ -158,6 +158,6 @@ See the [current development plan](DEVELOPMENT_PLAN.md) for upcoming work. The [
 
 ## Modal 异步端点和单文件接收
 
-服务端使用 `deploy.modal_jobs` 时，设置 `ASR_MODAL_BASE_URL`、`ASR_MODAL_API_KEY`、`ASR_MODAL_KEY` 和 `ASR_MODAL_SECRET` 后运行 `asr 文件 -o 输出目录 --endpoint modal`。CLI 仅在服务声明 `chunk_upload_v1` 时分块传输，校验整件摘要和回执标识。此协议使用严格对齐，仍经正常转录转换、校验、交付与恢复流程。
+服务端使用 `deploy.modal_jobs` 时，设置 `ASR_MODAL_BASE_URL`、`ASR_MODAL_API_KEY`、`ASR_MODAL_KEY` 和 `ASR_MODAL_SECRET` 后运行 `asr 文件 -o 输出目录 --endpoint modal`。CLI 仅在服务声明 `chunk_upload_v1` 时分块传输，校验整件摘要和回执标识。新端点显式声明 5.2 局部对齐能力时，分块协议也会申请并核对服务端回显，其余端点保持严格对齐。先升级客户端再部署新服务端。
 
 为每个输入指定独立输出目录。命令成功后，调用 `asr_delivery.read_single(output, source)` 取得文件名到原始字节的映射。接口检查输入版本、唯一归属及已提交的整组文件，失败时不得从目录猜测成品。私有任务库不属于交付物。

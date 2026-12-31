@@ -776,7 +776,7 @@ def request_fingerprint(row, audio, ep, args, *, submitted=False):
         mapping = json.loads(row["time_mapping"])
         if not isinstance(mapping, dict):
             raise ValueError("时间映射无效")
-        if mapping.get("method") == "piecewise_pts" or "binding_sha256" in mapping:
+        if mapping.get("method") in ("piecewise_pts", "single_gap_pts") or "binding_sha256" in mapping:
             import asr_piecewise
             asr_piecewise.validate(mapping, row)
             if not submitted:

@@ -5,6 +5,7 @@ import itertools
 import json
 import re
 import struct
+import subprocess
 from bisect import bisect_left, bisect_right
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -16,6 +17,7 @@ ACCEPT_NEW = True
 RATE = 48000
 SIZE = 1024
 METHOD = "piecewise_pts"
+SINGLE = "single_gap_pts"
 PROFILE = {
     "codec_name": "aac",
     "profile": "LC",
@@ -230,7 +232,90 @@ def validate(mapping, row):
         raise ValueError("分段时钟证据缺失或无效") from exc
 
 
+def continuous_pcm(path):
+    """Count actual decoded mono frames, without filling PTS gaps or buffering the file."""
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "s16le",
+        "-",
+    ]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        size = sum(len(b) for b in iter(lambda: proc.stdout.read(1048576), b""))
+        check(proc.wait() == 0 and size > 0 and size % 2 == 0, "无法核实连续 PCM 时钟")
+    return dict(rate=16000, channels=1, frames=size // 2, mode="continuous_s16le")
+
+
+def _single(m, row):
+    """One forward edit in an otherwise sample-exact, directly uploaded AAC stream."""
+    check(
+        m["version"] == 1
+        and "offset_sec" not in m
+        and m["mode"] == row["audio_preset"] == "original"
+    )
+    check(seal(m, row) == m["binding_sha256"], "单间隙时间映射绑定不符")
+    check(
+        row["audio_version"] == row["source_version"]
+        and row["audio_sha256"] == row["source_sha256"]
+        and re.fullmatch("[0-9a-f]{64}", row["source_sha256"])
+        and Path(row["video_path"]).suffix.lower() == ".m4a"
+    )
+    (t,) = m["tracks"]
+    c, f, pcm = m["container"], m["frames"], m["pcm"]
+    rate = int(t["sample_rate"])
+    check(
+        t["codec_name"] == "aac"
+        and t["profile"] == "LC"
+        and t["index"] == row["audio_stream_index"]
+        and 0 < rate == f["sample_rate"]
+        and t["time_base"] == f"1/{rate}"
+        and c["format_name"].startswith("mov,")
+        and t["start_pts"] == f["first"] == 0
+        and Decimal(t["start_time"]) == Decimal(c["start_time"]) == 0
+    )
+    zero, (i, n, pts) = f["anchors"]
+    count = f["frames"]
+    check(
+        zero == [0, 0, 0]
+        and all(type(v) is int for v in (i, n, pts, count))
+        and 0 < i <= count - 2
+        and n == i * SIZE
+        and pts > n
+        and f["last_duration"] == SIZE
+    )
+    samples = count * SIZE
+    end = samples + pts - n
+    check(
+        f["samples"] == samples
+        and f["end_pts"] == t["duration_ts"] == end
+        and abs(Decimal(c["duration"]) * rate - end) <= Decimal(rate) / 2000000
+        and round(Decimal(c["duration"]) * 1000) == row["source_duration_ms"]
+    )
+    check(
+        pcm["rate"] == 16000
+        and pcm["channels"] == 1
+        and pcm["mode"] == "continuous_s16le"
+        and type(pcm["frames"]) is int
+        and abs(pcm["frames"] * rate - samples * 16000) < rate,
+        "连续解码采样数与音轨冲突",
+    )
+
+
 def _validate(m, row):
+    if m["method"] == SINGLE:
+        return _single(m, row)
     check(
         m["method"] == METHOD
         and type(m["version"]) is int
@@ -317,13 +402,14 @@ class Projection:
 
     def __init__(self, mapping):
         frames = mapping["frames"]
+        self.rate = frames["sample_rate"] if mapping.get("method") == SINGLE else RATE
         self.cuts = [n for _, n, p in frames["anchors"]]
         self.shifts = [p - n for _, n, p in frames["anchors"]]
         self.limit = frames["samples"] - (SIZE - frames["last_duration"])
         self.end = frames["end_pts"]
 
     def span(self, item):
-        a, b = (Fraction(str(item[k])) * RATE for k in ("start", "end"))
+        a, b = (Fraction(str(item[k])) * self.rate for k in ("start", "end"))
         check(0 <= a <= b <= self.limit, "端点进入未经证实的末帧或超出解码范围")
         x = a + self.shifts[bisect_right(self.cuts, a) - 1]
         y = x if a == b else b + self.shifts[bisect_left(self.cuts, b) - 1]

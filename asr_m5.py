@@ -203,18 +203,19 @@ class Client(core.AsrClient):
                 for block in blocks:
                     whole.update(block)
                 digests.extend(pool.map(put, filter(None, blocks)))
+        params = {"suffix": path.suffix.lower(), "sha256": whole.hexdigest()}
+        if self.allow_partial_alignment:
+            params["allow_partial_alignment"] = "true"
         _, raw, _ = self.request(
             "POST",
             f"/assemble/{upload}",
-            params={"suffix": path.suffix.lower(), "sha256": whole.hexdigest()},
+            params=params,
             json=digests,
         )
         return task_envelope(raw, upload)
 
     def upload(self, path, route):
         if self.chunk_upload:
-            if self.allow_partial_alignment:
-                raise core.AsrProtocolError("分块上传 v1 仅支持严格对齐")
             return self.upload_chunks(path)
         # HTTPX streams multipart file handles, including Content-Length for regular files.
         fields = {"return_timestamps": "true", "include_words": "true"}

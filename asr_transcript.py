@@ -285,7 +285,7 @@ def _source(row):
     )
     container = clock.get("container")
     require(isinstance(container, dict), "缺少原容器信息")
-    if clock.get("method") == pw.METHOD:
+    if clock.get("method") in (pw.METHOD, pw.SINGLE):
         pw.validate(clock, row)
         return source, None, clock
     require("binding_sha256" not in clock, "时间映射方法冲突")
@@ -709,7 +709,10 @@ def convert(raw, row, *, transcript_id, diagnostics=None):
             lo, hi = owner["bounds"]
             require(last_word <= a and lo <= a <= b <= hi, "分段映射后词逆序或归属冲突")
             last_word = a
-        return {"start_ms": round(a / 48), "end_ms": round(b / 48)}
+        return {
+            "start_ms": round(a * 1000 / projection.rate),
+            "end_ms": round(b * 1000 / projection.rate),
+        }
 
     out = dict(
         schema_version=VERSION,

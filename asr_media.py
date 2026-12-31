@@ -122,7 +122,7 @@ def digest(path, version):
     return result
 
 
-def frame_clock(path, track, profile=None):
+def frame_clock(path, track, profile=None, *, single_gap=False):
     """Stream timestamps without retaining a potentially hours-long frame list."""
     rate = int(track.get("sample_rate", 0))
     tick = Fraction(track.get("time_base", "0"))
@@ -134,6 +134,8 @@ def frame_clock(path, track, profile=None):
     first = None
     count = samples = 0
     max_error = 0.0
+    gap = None
+    uniform = True
     cmd = [
         "ffprobe",
         "-v",
@@ -185,7 +187,23 @@ def frame_clock(path, track, profile=None):
                     first_time = float(fields[1])
                     if not math.isfinite(first_time):
                         raise ValueError("无效音频起点")
-                difference = abs((pts - first) * scale - samples * tick.denominator)
+                uniform = uniform and size == pw.SIZE
+                shift = gap[2] - gap[1] if gap else 0
+                difference = abs(
+                    (pts - first) * scale - (samples + shift) * tick.denominator
+                )
+                if single_gap and (difference > scale or (gap and difference)):
+                    if (
+                        not uniform
+                        or gap
+                        or first != 0
+                        or max_error
+                        or pts <= samples
+                        or tick != Fraction(1, rate)
+                    ):
+                        raise ValueError("音轨时间轴跳变或漂移，无法验证单一正向间隙")
+                    gap = [count, samples, pts]
+                    difference = 0
                 error = difference / (rate * tick.denominator)
                 if difference > scale:
                     raise ValueError(
@@ -199,6 +217,18 @@ def frame_clock(path, track, profile=None):
             raise
         if proc.wait() or not samples:
             raise ValueError("音轨时间轴探测失败")
+    if gap:
+        if not uniform or count < gap[0] + 2:
+            raise ValueError("跳点后缺少连续帧证据")
+        return dict(
+            first=first,
+            frames=count,
+            samples=samples,
+            sample_rate=rate,
+            anchors=[[0, 0, 0], gap],
+            last_duration=pw.SIZE,
+            end_pts=samples + gap[2] - gap[1],
+        )
     return {
         "first": first_time,
         "samples": samples,
@@ -230,7 +260,22 @@ def timeline(path, info):
     )
     if profile:
         pw.require_enabled()
-    frames = frame_clock(path, track, profile)
+    direct_aac = (
+        len(info.tracks) == 1
+        and path.suffix.lower() == ".m4a"
+        and fmt == "mov"
+        and origin == 0
+        and track.get("codec_name") == "aac"
+        and track.get("profile") == "LC"
+        and track.get("time_base") == f"1/{track.get('sample_rate')}"
+    )
+    frames = frame_clock(path, track, profile, single_gap=direct_aac)
+    if direct_aac and "anchors" in frames:
+        pw.require_enabled()
+        evidence.update(
+            method=pw.SINGLE, version=1, frames=frames, pcm=pw.continuous_pcm(path)
+        )
+        return evidence, frames["samples"] / frames["sample_rate"]
     if profile:
         tools = {
             name: subprocess.check_output([name, "-version"], timeout=10)
@@ -393,7 +438,7 @@ def prepare(row, cache):
         mapping = json.loads(row["time_mapping"])
         if not isinstance(mapping, dict):
             raise ValueError("缓存时间映射无效")
-        if mapping.get("method") == pw.METHOD:
+        if mapping.get("method") in (pw.METHOD, pw.SINGLE):
             pw.validate(mapping, row)
             pw.require_enabled()
         elif (
@@ -413,6 +458,8 @@ def prepare(row, cache):
         and source.suffix.lower() in AUDIO_EXTENSIONS
         and source.stat().st_size <= MAX_BYTES
     )
+    if mapping["method"] == pw.SINGLE and not direct:
+        raise ValueError("单间隙音频必须原件直传")
     if direct:
         audio, preset = source, "original"
         audio_sha, audio_version = original, version
@@ -438,7 +485,7 @@ def prepare(row, cache):
         "audio_sha256": audio_sha,
         "audio_version": audio_version,
     }
-    if mapping["method"] == pw.METHOD:
+    if mapping["method"] in (pw.METHOD, pw.SINGLE):
         bound = dict(row, **evidence, audio_path=str(audio), audio_preset=preset)
         mapping["binding_sha256"] = pw.seal(mapping, bound)
         pw.validate(mapping, bound)
