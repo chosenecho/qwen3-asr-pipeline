@@ -49,6 +49,33 @@ class Delivery(test_asr_cli.CommandFixture):
         with self.assertRaises(ValueError):
             delivery.read_single(self.out, source)
 
+    def test_repair_pre_partial_mapping_digest(self):
+        def mixed(method, url, **kw):
+            status, body, kind = self.http(method, url, **kw)
+            if method == "GET" and url != "/health":
+                task = json.loads(body)
+                result = task["result"]
+                seg = result["segments"][0]
+                result["text"] = seg["text"] = "甲三乙"
+                result["words"] = seg["words"] = [
+                    {"text": c, "start": 0, "end": 1} for c in "甲3乙"
+                ]
+                body = json.dumps(task).encode()
+            return status, body, kind
+
+        with (
+            patch.object(cli.Client, "request", side_effect=mixed),
+            patch.object(
+                delivery.transcript, "_matches", delivery.transcript._complete_matches
+            ),
+        ):
+            self.call()
+        old = self.paths["json"].read_bytes()
+        self.assertEqual(json.loads(old)["quality"]["unmapped_word_count"], 3)
+        self.paths["json"].unlink()
+        self.call("--offline")
+        self.assertEqual(self.paths["json"].read_bytes(), old)
+
     def test_local_only_repair(self):
         self.call()
         expected = self.row()

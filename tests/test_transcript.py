@@ -148,6 +148,21 @@ class Conversion(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.convert(dict(x, **change))
 
+    def test_mixed_positions_preserve_content_and_times(self):
+        raw = task("甲，A.B！乙", [unit("甲", 0, 0), unit("AB"), unit("乙")])
+        old = convert(raw, self.row, transcript_id="local", _legacy_positions=True)
+        current = self.convert(raw)
+        self.assertEqual(render(old), render(current))
+        self.assertEqual(current["quality"]["unmapped_word_count"], 1)
+        self.assertEqual(current["quality"]["zero_duration_word_count"], 1)
+        self.assertEqual(
+            [(w["char_start"], w["char_end"]) for w in current["words"]],
+            [(0, 1), (None, None), (6, 7)],
+        )
+        for word, prior in zip(current["words"], old["words"], strict=True):
+            for key in ("start_ms", "end_ms", "text"):
+                self.assertEqual(word[key], prior[key])
+
     def test_repeated_words(self):
         x = task("好好", [unit("好"), unit("好")])
         d = self.convert(x)

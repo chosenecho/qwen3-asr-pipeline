@@ -169,7 +169,10 @@ def _receipt(db, row, endpoint):
         mapping = transcript.parse(row["time_mapping"])
         if not isinstance(mapping, dict):
             raise ValueError("时间映射无效")
-        if mapping.get("method") in ("piecewise_pts", "single_gap_pts") or "binding_sha256" in mapping:
+        if (
+            mapping.get("method") in ("piecewise_pts", "single_gap_pts")
+            or "binding_sha256" in mapping
+        ):
             import asr_piecewise
 
             asr_piecewise.validate(mapping, row)
@@ -232,12 +235,16 @@ def _summary(document):
     }
 
 
-def _convert(row, raw):
+def _convert(row, raw, *, legacy_positions=False):
     notes = []
     if not row["asr_task_id"] and not row["endpoint_id"]:
         row = dict(row, digests={"json": transcript.parse(row["receipt"])["sha256"]})
     document = transcript.convert(
-        raw, row, transcript_id=row["transcript_id"], diagnostics=notes
+        raw,
+        row,
+        transcript_id=row["transcript_id"],
+        diagnostics=notes,
+        _legacy_positions=legacy_positions,
     )
     txt, srt = transcript.render(document)
     return (
@@ -433,6 +440,10 @@ def repair(db, row, paths):
             )
         raw = _read(root / "response", info["sha256"])
         files, _, summary = _convert(bound, raw)
+        if digest(files["json"]) != expected["json"]:
+            # Pre-upgrade receipts can require all-null positions for a mixed segment.
+            # The original digest remains mandatory for every reconstructed file.
+            files, _, summary = _convert(bound, raw, legacy_positions=True)
         if (
             summary["version"] != row["transcript_version"]
             or info.get("summary", summary) != summary

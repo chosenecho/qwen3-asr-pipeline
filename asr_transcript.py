@@ -334,7 +334,7 @@ def _source(row):
     return source, offset, None
 
 
-def _matches(text, items):
+def _complete_matches(text, items):
     """Exact ordered matches from both ends, in Unicode code points."""
     result = []
     pos = 0
@@ -352,6 +352,70 @@ def _matches(text, items):
         if result[j][0] != i:
             result[j] = None
         pos = i
+    return result
+
+
+def _matches(text, items):
+    """Resolve ordered spans without assigning a non-literal source slice."""
+    complete = _complete_matches(text, items)
+    if complete is not None:
+        return complete
+
+    # If the aligner's entire character stream is accounted for, a token
+    # spanning punctuation still occupies its place in the sequence. Never
+    # publish a discontiguous slice or use normalization to rewrite text.
+    positions = [i for i, c in enumerate(text) if c.isalnum() or c == "'"]
+    if "".join(text[i] for i in positions) == "".join(w["text"] for w in items):
+        spans = []
+        offset = 0
+        for item in items:
+            start = positions[offset]
+            offset += len(item["text"])
+            end = positions[offset - 1] + 1
+            spans.append((start, end) if text[start:end] == item["text"] else None)
+        return spans
+
+    # No full match. Prefix scores count whole words, never partial characters.
+    # Bound exceptional input costs. Unresolved positions are optional.
+    size = len(text)
+    result = [None] * len(items)
+    if size * len(items) > 1_000_000:
+        return result
+    prefix = [[0] * (size + 1)]
+    for item in items:
+        token = item["text"]
+        prev = prefix[-1]
+        row = prev.copy()
+        for end in range(1, size + 1):
+            row[end] = max(row[end], row[end - 1])
+            if text.endswith(token, 0, end):
+                row[end] = max(row[end], prev[end - len(token)] + 1)
+        prefix.append(row)
+
+    # For each word, test whether an optimal solution can skip it or use
+    # another occurrence. Suffix scores only need the next row.
+    best = prefix.pop()[-1]
+    suffix = [0] * (size + 1)
+    for i in reversed(range(len(items))):
+        token = items[i]["text"]
+        before = prefix.pop()
+        row = suffix.copy()
+        optional = False
+        spans = []
+        for start in range(size, -1, -1):
+            if before[start] + suffix[start] == best:
+                optional = True
+            if start < size:
+                row[start] = max(row[start], row[start + 1])
+            if text.startswith(token, start):
+                end = start + len(token)
+                score = 1 + suffix[end]
+                row[start] = max(row[start], score)
+                if before[start] + score == best:
+                    spans.append((start, end))
+        if not optional and len(spans) == 1:
+            result[i] = spans[0]
+        suffix = row
     return result
 
 
@@ -573,7 +637,7 @@ def _check_chunks(segments, clock=None):
     return len(gaps)
 
 
-def convert(raw, row, *, transcript_id, diagnostics=None):
+def convert(raw, row, *, transcript_id, diagnostics=None, _legacy_positions=False):
     """Convert an unmodified M5 response bound by saved task ID or archive digest."""
     row = dict(row)
     task = (
@@ -733,7 +797,8 @@ def convert(raw, row, *, transcript_id, diagnostics=None):
         if partial:
             segment_times["chunk"] = s["chunk"]
         start = len(out["words"])
-        locations = _matches(s["text"], s["words"])
+        match = _complete_matches if _legacy_positions else _matches
+        locations = match(s["text"], s["words"])
         for j, w in enumerate(s["words"]):
             pair = locations[j] if locations else None
             a, b = (s["char_start"] + x for x in pair) if pair else (None, None)
